@@ -205,10 +205,10 @@ export default function AuthPortal({ initialRequestedRole }: AuthPortalProps) {
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-center">
                   <span className="text-[10px] text-slate-500 font-mono block uppercase tracking-wider mb-2">Simulated Outbox Preview</span>
                   <div className="text-xs text-slate-400 text-left border-t border-slate-800/80 pt-2 space-y-1">
-                    <p><strong className="text-slate-300">From:</strong> auth@sizzlr-saas.com</p>
+                    <p><strong className="text-slate-300">From:</strong> auth@dinemitras.com</p>
                     <p><strong className="text-slate-300">To:</strong> {currentUser.email}</p>
                     <p><strong className="text-slate-300">Subject:</strong> Verify your restaurant account</p>
-                    <p className="mt-3 text-slate-300 italic">"Welcome to Sizzlr! Click the button below to verify your email and unlock your brand dashboard."</p>
+                    <p className="mt-3 text-slate-300 italic">"Welcome to Dinemitras! Click the button below to verify your email and unlock your brand dashboard."</p>
                   </div>
                 </div>
 
@@ -334,7 +334,7 @@ export default function AuthPortal({ initialRequestedRole }: AuthPortalProps) {
               className="space-y-6"
             >
               <p className="text-xs text-slate-400 leading-relaxed mb-4">
-                Sizzlr is natively multi-branch! Let's set up your first physical branch location where digital QR ordering will be active.
+                Dinemitras is natively multi-branch! Let's set up your first physical branch location where digital QR ordering will be active.
               </p>
 
               <div className="space-y-4">
@@ -432,7 +432,7 @@ export default function AuthPortal({ initialRequestedRole }: AuthPortalProps) {
               <Layers className="w-5 h-5 text-white" />
             </div>
             <div>
-              <span className="font-bold tracking-tight text-white text-base">Sizzlr QR SaaS</span>
+              <span className="font-bold tracking-tight text-white text-base">Dinemitras QR SaaS</span>
               <p className="text-[10px] font-mono text-amber-400 uppercase tracking-widest font-semibold">Multi-Tenant Console</p>
             </div>
           </div>
@@ -653,7 +653,7 @@ export default function AuthPortal({ initialRequestedRole }: AuthPortalProps) {
                   <span className="text-amber-500 font-bold hover:underline">Create Restaurant Account</span>
                 </button>
 
-                <div className="pt-1">
+                {/* <div className="pt-1">
                   <button
                     type="button"
                     onClick={() => {
@@ -664,7 +664,7 @@ export default function AuthPortal({ initialRequestedRole }: AuthPortalProps) {
                   >
                     Go to Guest Ordering App
                   </button>
-                </div>
+                </div> */}
               </div>
             </form>
           ) : (

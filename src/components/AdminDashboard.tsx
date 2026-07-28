@@ -299,7 +299,7 @@ export default function AdminDashboard() {
   const [billingGst, setBillingGst] = useState(activeRest?.gstPercent || 5);
   const [billingServiceCharge, setBillingServiceCharge] = useState(activeRest?.serviceChargePercent || 5);
   const [billingHeader, setBillingHeader] = useState(activeRest?.receiptHeader || 'Thank you for dining with us!');
-  const [billingFooter, setBillingFooter] = useState(activeRest?.receiptFooter || 'Visit again! Dev by Sizzlr POS');
+  const [billingFooter, setBillingFooter] = useState(activeRest?.receiptFooter || 'Visit again! Dev by Dinemitras POS');
   const [billingAutoPrint, setBillingAutoPrint] = useState(activeRest?.autoPrint || false);
   const [billingPrinterType, setBillingPrinterType] = useState(activeRest?.printerType || 'thermal_80mm');
   const [billingReceiptWidth, setBillingReceiptWidth] = useState(activeRest?.receiptWidth || '80mm');
@@ -314,7 +314,7 @@ export default function AdminDashboard() {
       setBillingGst(activeRest.gstPercent || 5);
       setBillingServiceCharge(activeRest.serviceChargePercent || 5);
       setBillingHeader(activeRest.receiptHeader || 'Thank you for dining with us!');
-      setBillingFooter(activeRest.receiptFooter || 'Visit again! Dev by Sizzlr POS');
+      setBillingFooter(activeRest.receiptFooter || 'Visit again! Dev by Dinemitras POS');
       setBillingAutoPrint(activeRest.autoPrint || false);
       setBillingPrinterType(activeRest.printerType || 'thermal_80mm');
       setBillingReceiptWidth(activeRest.receiptWidth || '80mm');
@@ -2380,51 +2380,6 @@ export default function AdminDashboard() {
                   </div>
                 </div>
 
-                {/* Section C: Thermal Print Parameters */}
-                <div className="space-y-4">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block font-mono">3. Printer Terminal</span>
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="text-[10px] text-slate-400 font-bold uppercase block mb-1">Receipt Size</label>
-                        <select
-                          value={billingReceiptWidth}
-                          onChange={(e) => setBillingReceiptWidth(e.target.value as any)}
-                          className="w-full bg-slate-950 border border-slate-850 rounded-xl px-2 py-2 text-xs text-white outline-none focus:border-amber-500 font-mono cursor-pointer"
-                        >
-                          <option value="58mm">58mm (Thermal)</option>
-                          <option value="80mm">80mm (Standard)</option>
-                          <option value="A4">A4 Invoice Sheet</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-slate-400 font-bold uppercase block mb-1">Interface</label>
-                        <select
-                          value={billingPrinterType}
-                          onChange={(e) => setBillingPrinterType(e.target.value as any)}
-                          className="w-full bg-slate-950 border border-slate-850 rounded-xl px-2 py-2 text-xs text-white outline-none focus:border-amber-500 font-mono cursor-pointer"
-                        >
-                          <option value="thermal_58mm">Thermal 58mm Bluetooth</option>
-                          <option value="thermal_80mm">Thermal 80mm WiFi/USB</option>
-                          <option value="a4_laser">A4 Office Desktop Laser</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between bg-slate-950 border border-slate-850 p-2.5 rounded-xl">
-                      <div className="flex flex-col">
-                        <span className="text-[10px] text-white font-extrabold uppercase">Auto-Print Receipts</span>
-                        <span className="text-[9px] text-slate-500">Auto-print invoice upon order serve</span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={billingAutoPrint}
-                        onChange={(e) => setBillingAutoPrint(e.target.checked)}
-                        className="w-4 h-4 rounded text-amber-500 focus:ring-amber-500 bg-slate-900 border-slate-800"
-                      />
-                    </div>
-                  </div>
-                </div>
               </div>
 
               {/* Header/Footer Texts */}
@@ -2459,9 +2414,6 @@ export default function AdminDashboard() {
                       serviceChargePercent: billingServiceCharge,
                       receiptHeader: billingHeader,
                       receiptFooter: billingFooter,
-                      autoPrint: billingAutoPrint,
-                      printerType: billingPrinterType as any,
-                      receiptWidth: billingReceiptWidth as any,
                       currency: billingCurrency,
                       logoUrl: billingLogoUrl,
                       address: billingAddress,

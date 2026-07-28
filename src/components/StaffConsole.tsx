@@ -4,7 +4,8 @@
  */
 
 import React, { useState } from 'react';
-import { useAppState } from '../state';
+import { useAppState, toUUID } from '../state';
+import { queueAction } from '../services/indexedDB';
 import { supabase } from '../supabaseClient';
 import {
   ChefHat,
@@ -44,11 +45,40 @@ import {
   ShieldAlert,
   ArrowLeft,
   Plus,
-  Minus
+  Minus,
+  Wifi
 } from 'lucide-react';
-import { OrderStatus, TableStatus, PaymentMethod, ServiceRequestType, UserRole, formatIndianCurrency, ReceiptStatus } from '../types';
+import { OrderStatus, TableStatus, PaymentMethod, ServiceRequestType, UserRole, formatIndianCurrency, ReceiptStatus, TableSession } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 import AuthPortal from './AuthPortal';
+
+export interface CashierPrinterSettings {
+  connectionType: 'usb' | 'lan';
+  printerName: string;
+  ipAddress: string;
+  port: string;
+  paperSize: '58mm' | '80mm';
+  autoPrint: boolean;
+  copies: number;
+  printLogo: boolean;
+  printQr: boolean;
+  printGst: boolean;
+  status: 'Connected' | 'Disconnected' | 'Printing' | 'Offline' | 'Paper Out' | 'Error';
+}
+
+export interface CashierPrinterSettings {
+  connectionType: 'usb' | 'lan';
+  printerName: string;
+  ipAddress: string;
+  port: string;
+  paperSize: '58mm' | '80mm';
+  autoPrint: boolean;
+  copies: number;
+  printLogo: boolean;
+  printQr: boolean;
+  printGst: boolean;
+  status: 'Connected' | 'Disconnected' | 'Printing' | 'Offline' | 'Paper Out' | 'Error';
+}
 
 export default function StaffConsole() {
   const {
@@ -88,7 +118,19 @@ export default function StaffConsole() {
     setTables,
     setOrders,
     selectedBranchId,
-    customerRequestService
+    customerRequestService,
+    isOffline,
+    isSyncing,
+    lastSyncTime,
+    pendingBillsCount,
+    pendingOrdersCount: offlinePendingOrdersCount,
+    storageUsed,
+    showSyncPrompt,
+    setShowSyncPrompt,
+    activeConflict,
+    triggerManualSync,
+    resolveConflict,
+    updatePendingCounts
   } = useAppState();
 
   const activeBranchId = selectedBranchId || currentUser?.branchId;
@@ -286,7 +328,28 @@ export default function StaffConsole() {
   }, [staffSubRole, setStaffSubRole]);
 
   // POS Billing Module State Additions
-  const [posTab, setPosTab] = useState<'register' | 'reports'>('register');
+  const [posTab, setPosTab] = useState<'register' | 'reports' | 'offline' | 'settings'>('register');
+  
+  // Cashier Printer Setup States
+  const [localPrinterSettings, setLocalPrinterSettings] = useState<CashierPrinterSettings>(() => {
+    const saved = localStorage.getItem('cashier_printer_settings');
+    if (saved) return JSON.parse(saved);
+    return {
+      connectionType: 'usb',
+      printerName: 'XP-80 Thermal Receipt Printer',
+      ipAddress: '192.168.1.100',
+      port: '9100',
+      paperSize: '80mm',
+      autoPrint: true,
+      copies: 1,
+      printLogo: true,
+      printQr: true,
+      printGst: true,
+      status: 'Connected'
+    };
+  });
+  const [isScanning, setIsScanning] = useState<boolean>(false);
+  const [scannedPrinters, setScannedPrinters] = useState<string[]>([]);
   const [customDiscount, setCustomDiscount] = useState<number>(0);
   const [customCouponCode, setCustomCouponCode] = useState<string>('');
   const [customServiceChargePercent, setCustomServiceChargePercent] = useState<number | undefined>(undefined);
@@ -360,6 +423,15 @@ export default function StaffConsole() {
 
   const handleCashierSettle = (sessionId: string) => {
     const { payment } = cashierSettleTable(sessionId, cashierPayMethod);
+    
+    // Auto-Print Receipt if enabled locally
+    if (localPrinterSettings.autoPrint && localPrinterSettings.status === 'Connected') {
+      addBillPrintLog(payment.invoiceNumber, 'print').then();
+      setPrintAnimation(true);
+      setTimeout(() => setPrintAnimation(false), 4000);
+      addSystemNotification(`🖨️ Auto-printed Receipt ${payment.invoiceNumber} to ${localPrinterSettings.printerName}`);
+    }
+
     setSettledInvoice({
       ...payment,
       details: getSessionSettleDetails(sessionId)
@@ -421,9 +493,57 @@ export default function StaffConsole() {
         </div>
       </div>
 
+      {/* Offline Status Banner */}
+      {isOffline && (
+        <div className="bg-rose-500/10 border-b border-rose-500/20 text-rose-400 text-[10px] font-mono px-4 py-1.5 text-center flex items-center justify-center gap-2 select-text shrink-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping shrink-0" />
+          <span>Offline Mode Enabled – Bills will sync automatically when the internet connection is restored.</span>
+        </div>
+      )}
+
+      {/* Sync Prompt Alert */}
+      {showSyncPrompt && (
+        <div className="fixed bottom-4 right-4 z-50 bg-[#11131e] border border-emerald-500/40 p-4 rounded-2xl shadow-2xl max-w-sm space-y-3 font-sans">
+          <div className="flex items-center gap-2 text-emerald-400 font-extrabold text-xs">
+            <Wifi className="w-4 h-4 text-emerald-400 animate-bounce" />
+            <span>🌐 Internet Connected</span>
+          </div>
+          <p className="text-[11px] text-slate-300 leading-normal">
+            We found {pendingBillsCount} offline transactions ready to sync. Would you like to synchronize now?
+          </p>
+          <div className="flex gap-2 justify-end text-[10px] font-black uppercase tracking-wider">
+            <button
+              onClick={() => setShowSyncPrompt(false)}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 text-slate-455 hover:text-white hover:bg-slate-750 transition cursor-pointer"
+            >
+              Sync Later
+            </button>
+            <button
+              onClick={async () => {
+                setShowSyncPrompt(false);
+                await triggerManualSync();
+              }}
+              className="px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-955 hover:bg-emerald-400 transition cursor-pointer"
+            >
+              Sync Now
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 2. Operational Panes Container */}
       <div className="flex-1 overflow-y-auto p-4 relative">
-        {!hasAccessToCurrentRoute ? (
+        {isOffline && staffSubRole !== 'cashier' ? (
+          <div className="flex flex-col items-center justify-center p-8 min-h-[50vh] text-center font-sans space-y-4">
+            <div className="w-16 h-16 rounded-full bg-rose-500/10 border border-rose-500/25 flex items-center justify-center mx-auto mb-2 animate-pulse">
+              <ShieldAlert className="w-8 h-8 text-rose-500" />
+            </div>
+            <h2 className="text-sm font-black text-white tracking-tight uppercase">Offline Mode Restricted</h2>
+            <p className="text-xs text-slate-400 max-w-sm leading-relaxed">
+              Offline operations are strictly limited to the **Cashier POS** module. Waiter Alerts, Kitchen display, and dashboards require an active internet connection.
+            </p>
+          </div>
+        ) : !hasAccessToCurrentRoute ? (
           <div className="flex flex-col items-center justify-center p-6 min-h-[50vh]">
             <motion.div
               initial={{ opacity: 0, y: 15 }}
@@ -922,7 +1042,7 @@ export default function StaffConsole() {
                       <div className="bg-[#11131e]/90 border border-slate-800/80 p-4 rounded-3xl space-y-3 shadow-md backdrop-blur-md">
                         <div className="flex items-center justify-between">
                           <div>
-                            <span className="text-[10px] text-amber-500 font-mono font-bold block uppercase tracking-wider">BROWSE SIZZLR MENU</span>
+                            <span className="text-[10px] text-amber-500 font-mono font-bold block uppercase tracking-wider">BROWSE DINEMITRAS MENU</span>
                             <h3 className="text-sm font-black text-white">Select Items to Place Order</h3>
                           </div>
                           
@@ -1141,7 +1261,7 @@ export default function StaffConsole() {
                           <div className="h-full flex flex-col items-center justify-center text-center py-16 text-slate-600 space-y-2">
                             <ClipboardList className="w-10 h-10 text-slate-800" />
                             <span className="text-xs font-semibold">Your order cart is empty.</span>
-                            <p className="text-[10px] text-slate-500 leading-normal max-w-[200px]">Select items from Sizzlr menu on the left to build the order.</p>
+                            <p className="text-[10px] text-slate-500 leading-normal max-w-[200px]">Select items from Dinemitras menu on the left to build the order.</p>
                           </div>
                         )}
                       </div>
@@ -1698,7 +1818,7 @@ export default function StaffConsole() {
                   <CreditCard className="w-5 h-5 animate-pulse" />
                 </div>
                 <div>
-                  <h2 className="text-xs font-black text-white uppercase tracking-wider">POS Sizzlr Register Terminal</h2>
+                  <h2 className="text-xs font-black text-white uppercase tracking-wider">POS Dinemitras Register Terminal</h2>
                   <p className="text-[10px] text-slate-400 font-mono">
                     Printer: <span className="text-amber-400 uppercase font-bold">{activeRest.printerType || 'thermal_80mm'}</span> ({activeRest.receiptWidth || '80mm'}) • Auto-Print: <span className="text-emerald-400 font-bold">{activeRest.autoPrint ? 'ON' : 'OFF'}</span>
                   </p>
@@ -1706,13 +1826,13 @@ export default function StaffConsole() {
               </div>
 
               {/* POS Mode Switcher */}
-              <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 self-start md:self-auto shrink-0 select-none">
+              <div className="flex bg-slate-955 p-1 rounded-xl border border-slate-800 self-start md:self-auto shrink-0 select-none">
                 <button
                   onClick={() => {
                     setPosTab('register');
                     setSettledInvoice(null);
                   }}
-                  className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                     posTab === 'register'
                       ? 'bg-slate-800 text-white border border-slate-700 shadow font-extrabold'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1726,7 +1846,7 @@ export default function StaffConsole() {
                     setPosTab('reports');
                     setSettledInvoice(null);
                   }}
-                  className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                     posTab === 'reports'
                       ? 'bg-slate-800 text-white border border-slate-700 shadow font-extrabold'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1734,6 +1854,39 @@ export default function StaffConsole() {
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5 text-indigo-400" />
                   <span>Reports & Audits</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setPosTab('offline' as any);
+                    setSettledInvoice(null);
+                  }}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    posTab === ('offline' as any)
+                      ? 'bg-slate-800 text-white border border-slate-700 shadow font-extrabold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5 text-rose-450" />
+                  <span>Offline Manager</span>
+                  {pendingBillsCount + offlinePendingOrdersCount > 0 && (
+                    <span className="bg-rose-500 text-white text-[9px] font-black h-4 min-w-4 px-1 rounded-full flex items-center justify-center animate-pulse">
+                      {pendingBillsCount + offlinePendingOrdersCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  onClick={() => {
+                    setPosTab('settings' as any);
+                    setSettledInvoice(null);
+                  }}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    posTab === ('settings' as any)
+                      ? 'bg-slate-800 text-white border border-slate-700 shadow font-extrabold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Printer className="w-3.5 h-3.5 text-amber-455 animate-pulse" />
+                  <span>Printer Setup</span>
                 </button>
               </div>
             </div>
@@ -1798,20 +1951,77 @@ export default function StaffConsole() {
                     </div>
                   )}
 
-                  {/* Manual Table Checkout Directory */}
-                  <div className="pt-2">
-                    <span className="text-[9px] font-bold text-slate-500 font-mono block uppercase mb-2 tracking-widest">DINING DIRECTORY</span>
-                    <div className="grid grid-cols-2 gap-2">
-                      {restTables
-                        .filter((t) => t.status === TableStatus.OCCUPIED || t.status === TableStatus.BILL_REQUESTED)
-                        .map((tbl) => {
-                          const relativeOrder = restOrders.find(o => o.tableId === tbl.id && o.status !== OrderStatus.COMPLETED) || restOrders.find(o => o.tableId === tbl.id);
-                          if (!relativeOrder) return null;
-                          const isSelected = activeBillSettleSessionId === relativeOrder.sessionId;
-                          return (
-                            <button
-                              key={tbl.id}
-                              onClick={() => {
+                  {/* Dining Directory */}
+                  <div className="pt-2 space-y-2">
+                    <div className="flex items-center justify-between pb-1 border-b border-slate-800/40">
+                      <span className="text-[9px] font-bold text-slate-500 font-mono block uppercase tracking-widest">DINING DIRECTORY</span>
+                      <button
+                        onClick={async () => {
+                          const walkInTableId = 'walk_in';
+                          const exists = tableSessions.find(s => s.tableId === walkInTableId && s.isActive);
+                          if (exists) {
+                            setActiveBillSettleSessionId(exists.id);
+                            return;
+                          }
+                          const newSessId = crypto.randomUUID();
+                          const newSessToken = `token_${Date.now()}`;
+                          const createdSess: TableSession = {
+                            id: newSessId,
+                            tableId: walkInTableId,
+                            restaurantId: selectedRestaurantId,
+                            branchId: activeBranchId || 'branch_1a',
+                            customerName: 'Walk-in Guest',
+                            joinedAt: new Date().toISOString(),
+                            startedAt: new Date().toISOString(),
+                            isActive: true,
+                            totalBill: 0,
+                            sessionToken: newSessToken,
+                            status: 'ACTIVE',
+                            paymentStatus: 'pending'
+                          };
+
+                          setTableSessions((prev) => [...prev, createdSess]);
+                          setActiveBillSettleSessionId(newSessId);
+                          
+                          if (isOffline) {
+                            await queueAction('CREATE_SESSION', createdSess);
+                            await updatePendingCounts();
+                          } else {
+                            try {
+                              await supabase.from('table_sessions').insert([{
+                                id: newSessId,
+                                session_token: newSessToken,
+                                table_id: toUUID('table_1_1'),
+                                restaurant_id: selectedRestaurantId,
+                                branch_id: activeBranchId || 'branch_1a',
+                                customer_name: 'Walk-in Guest',
+                                status: 'Active',
+                                payment_status: 'pending'
+                              }]);
+                            } catch (e) {
+                              await queueAction('CREATE_SESSION', createdSess);
+                              await updatePendingCounts();
+                            }
+                          }
+                          addSystemNotification("✨ Created Walk-in Order Session");
+                        }}
+                        className="text-[8px] bg-emerald-500 text-slate-950 font-black px-1.5 py-0.5 rounded hover:bg-emerald-400 cursor-pointer active:scale-95 uppercase font-mono transition"
+                      >
+                        + Walk-in
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
+                      {restTables.map((tbl) => {
+                        const relativeOrder = orders.find(o => o.tableId === tbl.id && o.status !== OrderStatus.COMPLETED) || orders.find(o => o.tableId === tbl.id);
+                        const isSelected = activeBillSettleSessionId === relativeOrder?.sessionId;
+                        const hasActiveSess = tableSessions.some(s => s.tableId === tbl.id && s.isActive);
+                        
+                        return (
+                          <button
+                            key={tbl.id}
+                            onClick={async () => {
+                              if (hasActiveSess && relativeOrder) {
                                 setActiveBillSettleSessionId(relativeOrder.sessionId);
                                 setSettledInvoice(null);
                                 const receiptsList = receipts.filter(r => r.sessionId === relativeOrder.sessionId);
@@ -1826,21 +2036,77 @@ export default function StaffConsole() {
                                   setCustomCouponCode('');
                                   setCustomServiceChargePercent(undefined);
                                 }
-                              }}
-                              className={`p-2.5 rounded-xl border text-left cursor-pointer transition-all ${
-                                isSelected
-                                  ? 'bg-slate-800 border-amber-500/40 text-amber-400 font-bold'
-                                  : 'bg-[#11131e]/40 border-slate-800 hover:border-slate-700 text-slate-300'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between">
-                                <span className="font-extrabold text-xs">Table {tbl.tableNumber}</span>
-                                <span className={`w-1.5 h-1.5 rounded-full ${tbl.status === TableStatus.BILL_REQUESTED ? 'bg-amber-400 animate-pulse' : 'bg-indigo-400'}`} />
-                              </div>
-                              <span className="text-[8px] text-slate-500 font-mono block mt-0.5">Settle Orders</span>
-                            </button>
-                          );
-                        })}
+                              } else {
+                                if (!window.confirm(`Start billing session for Table ${tbl.tableNumber}?`)) return;
+                                
+                                const newSessId = crypto.randomUUID();
+                                const newSessToken = `token_${Date.now()}`;
+                                const guestName = `Guest @ T${tbl.tableNumber}`;
+                                
+                                const createdSess: TableSession = {
+                                  id: newSessId,
+                                  tableId: tbl.id,
+                                  restaurantId: selectedRestaurantId,
+                                  branchId: tbl.branchId,
+                                  customerName: guestName,
+                                  joinedAt: new Date().toISOString(),
+                                  startedAt: new Date().toISOString(),
+                                  isActive: true,
+                                  totalBill: 0,
+                                  sessionToken: newSessToken,
+                                  status: 'ACTIVE',
+                                  paymentStatus: 'pending'
+                                };
+
+                                setTableSessions((prev) => [...prev, createdSess]);
+                                setTables((prev) => prev.map((t) => t.id === tbl.id ? { ...t, status: TableStatus.OCCUPIED } : t));
+                                setActiveBillSettleSessionId(newSessId);
+
+                                if (isOffline) {
+                                  await queueAction('CREATE_SESSION', createdSess);
+                                  await updatePendingCounts();
+                                } else {
+                                  try {
+                                    await supabase.from('table_sessions').insert([{
+                                      id: newSessId,
+                                      session_token: newSessToken,
+                                      table_id: tbl.id,
+                                      restaurant_id: selectedRestaurantId,
+                                      branch_id: tbl.branchId,
+                                      customer_name: guestName,
+                                      status: 'Active',
+                                      payment_status: 'pending'
+                                    }]);
+                                    await supabase.from('restaurant_tables').update({ status: 'Occupied' }).eq('id', tbl.id);
+                                  } catch (e) {
+                                    await queueAction('CREATE_SESSION', createdSess);
+                                    await updatePendingCounts();
+                                  }
+                                }
+                                addSystemNotification(`✨ Started session for Table ${tbl.tableNumber}`);
+                              }
+                            }}
+                            className={`p-2 rounded-xl border text-left cursor-pointer transition-all ${
+                              isSelected
+                                ? 'bg-slate-800 border-amber-500/40 text-amber-400 font-bold font-mono'
+                                : hasActiveSess
+                                ? 'bg-[#11131e]/60 border-indigo-500/30 hover:border-slate-700 text-indigo-300 font-mono'
+                                : 'bg-[#11131e]/20 border-slate-900 hover:border-slate-800 text-slate-500 font-mono'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="font-extrabold text-[10px]">T-{tbl.tableNumber}</span>
+                              <span className={`w-1.5 h-1.5 rounded-full ${
+                                tbl.status === TableStatus.BILL_REQUESTED ? 'bg-amber-400 animate-pulse' :
+                                hasActiveSess ? 'bg-indigo-400' : 'bg-slate-650'
+                              }`} />
+                            </div>
+                            <span className="text-[7.5px] font-mono block mt-0.5">
+                              {hasActiveSess ? 'Settle Orders' : 'Available'}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -2183,7 +2449,7 @@ export default function StaffConsole() {
                           </button>
                         </div>
 
-                        {/* Printer width switcher */}
+                        {/* Local Cashier Printer Width Switcher */}
                         {previewType === 'thermal' && (
                           <div className="flex gap-1.5 items-center">
                             <span className="text-[8px] text-slate-500 font-mono">WIDTH:</span>
@@ -2191,10 +2457,10 @@ export default function StaffConsole() {
                               {['58mm', '80mm'].map((wd) => (
                                 <button
                                   key={wd}
-                                  onClick={() => adminUpdateBillingSettings(selectedRestaurantId, { receiptWidth: wd as any })}
+                                  onClick={() => setLocalPrinterSettings(prev => ({ ...prev, paperSize: wd as any }))}
                                   className={`px-1.5 py-0.5 text-[8px] font-mono font-black rounded ${
-                                    (activeRest.receiptWidth || '80mm') === wd
-                                      ? 'bg-amber-500 text-slate-950'
+                                    localPrinterSettings.paperSize === wd
+                                      ? 'bg-amber-500 text-slate-955'
                                       : 'text-slate-500 hover:text-slate-300'
                                   }`}
                                 >
@@ -2213,7 +2479,11 @@ export default function StaffConsole() {
                         <div className="bg-gradient-to-b from-slate-800 to-slate-900 h-6 rounded-t-xl border-t border-slate-700 border-x border-slate-850 flex items-center justify-between px-4 shadow-inner relative z-25">
                           <div className="w-16 h-1 bg-slate-950 rounded-full mx-auto shadow" />
                           <span className="text-[7px] text-slate-500 font-mono absolute left-4">ESC/POS SLOT</span>
-                          <span className="text-[7px] text-emerald-400 font-mono absolute right-4 animate-pulse">● ONLINE</span>
+                          <span className={`text-[7px] font-mono absolute right-4 animate-pulse ${
+                            localPrinterSettings.status === 'Connected' ? 'text-emerald-400' : 'text-rose-500 font-bold'
+                          }`}>
+                            ● {localPrinterSettings.status.toUpperCase()}
+                          </span>
                         </div>
 
                         {/* Slide-out paper block */}
@@ -2227,13 +2497,18 @@ export default function StaffConsole() {
                               // ============================================
                               <div
                                 className={`mx-auto bg-[#faf8ee] text-slate-900 p-5 shadow-2xl font-mono text-xs select-text ${
-                                  (activeRest.receiptWidth || '80mm') === '58mm' ? 'max-w-[260px] text-[10px]' : 'max-w-[340px] text-[11px]'
+                                  localPrinterSettings.paperSize === '58mm' ? 'max-w-[260px] text-[10px]' : 'max-w-[340px] text-[11px]'
                                 }`}
                                 style={{ boxShadow: '0 10px 30px rgba(0,0,0,0.5)' }}
                               >
                                 {/* Center Restaurant Details */}
+                                {activeReceipt.billNumber.startsWith('OFF-') && (
+                                  <div className="bg-rose-100 border border-rose-455 text-rose-700 font-black text-center py-1 mb-3 text-[9px] tracking-widest uppercase rounded">
+                                    *** OFFLINE MODE ***
+                                  </div>
+                                )}
                                 <div className="text-center space-y-1 border-b border-dashed border-slate-400 pb-3 mb-3">
-                                  {activeRest.logo && (
+                                  {activeRest.logo && localPrinterSettings.printLogo && (
                                     <img
                                       src={activeRest.logo}
                                       alt="Logo"
@@ -2243,7 +2518,12 @@ export default function StaffConsole() {
                                   <h3 className="text-xs font-black uppercase tracking-tight">{activeRest.name}</h3>
                                   <p className="text-[9px] text-slate-500 leading-normal whitespace-pre-line">{activeRest.receiptHeader || activeRest.description}</p>
                                   <p className="text-[9px] text-slate-500">PH: {activeRest.phone}</p>
-                                  <p className="text-[9px] text-slate-500">GSTIN: {currentUser?.onboardingStep === 5 ? '27AAAAA1111A1Z1' : 'Unregistered'}</p>
+                                  {localPrinterSettings.printGst && (
+                                    <>
+                                      <p className="text-[9px] text-slate-500">GSTIN: {activeRest.gstin || '27AAAAA1111A1Z1'}</p>
+                                      <p className="text-[9px] text-slate-500">FSSAI: {activeRest.fssai || '10020011000123'}</p>
+                                    </>
+                                  )}
                                 </div>
 
                                 {/* Bill Core Info */}
@@ -2332,8 +2612,17 @@ export default function StaffConsole() {
                                   <p className="whitespace-pre-line italic font-sans font-medium text-slate-500">
                                     {activeRest.receiptFooter || "Thank you for dining with us!\nVisit Again"}
                                   </p>
-                                  <p className="font-mono text-[7px] text-slate-300 mt-2">Sizzlr POS Engine v1.1.2</p>
+                                  <p className="font-mono text-[7px] text-slate-300 mt-2">Dinemitras POS Engine v1.1.2</p>
                                 </div>
+
+                                {localPrinterSettings.printQr && (
+                                  <div className="flex flex-col items-center justify-center pt-3 border-t border-dashed border-slate-300 mt-3 space-y-1">
+                                    <div className="w-16 h-16 border border-slate-300 p-1 bg-white flex items-center justify-center shadow">
+                                      <div className="w-full h-full bg-slate-900" style={{ backgroundImage: 'radial-gradient(circle, #fff 10%, transparent 11%)', backgroundSize: '5px 5px' }} />
+                                    </div>
+                                    <span className="text-[8px] text-slate-450 uppercase font-mono tracking-widest mt-1 animate-pulse">Scan to Pay & Feedback</span>
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               // ============================================
@@ -2441,7 +2730,7 @@ export default function StaffConsole() {
                                 </div>
 
                                 <div className="mt-6 pt-4 border-t border-dashed border-slate-200 flex justify-between items-center text-[8px] text-slate-400">
-                                  <span>Generated via Sizzlr ERP QR Cloud</span>
+                                  <span>Generated via Dinemitras ERP QR Cloud</span>
                                   <span>Authorized POS Signature</span>
                                 </div>
                               </div>
@@ -2494,7 +2783,7 @@ export default function StaffConsole() {
                           <div className="bg-slate-950 p-3 rounded-xl border border-slate-900 flex flex-col items-center justify-center space-y-2">
                             <div className="bg-white p-2 rounded-lg border border-slate-200">
                               <img
-                                src={`https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=upi://pay?pa=sizzlr@ybl%26am=${activeReceipt.grandTotal}%26tn=Table-${activeReceipt.tableNumber}`}
+                                src={`https://api.qrserver.com/v1/create-qr-code/?size=100x100&data=upi://pay?pa=dinemitras@ybl%26am=${activeReceipt.grandTotal}%26tn=Table-${activeReceipt.tableNumber}`}
                                 alt="UPI QR"
                                 className="w-24 h-24 referrerPolicy='no-referrer'"
                               />
@@ -2536,7 +2825,7 @@ export default function StaffConsole() {
                               const url = URL.createObjectURL(blob);
                               const link = document.createElement('a');
                               link.href = url;
-                              link.download = `Sizzlr_${activeReceipt.billNumber}.txt`;
+                              link.download = `Dinemitras_${activeReceipt.billNumber}.txt`;
                               document.body.appendChild(link);
                               link.click();
                               document.body.removeChild(link);
@@ -2590,7 +2879,7 @@ export default function StaffConsole() {
                 </div>
 
               </div>
-            ) : (
+            ) : posTab === 'reports' ? (
               // ===============================================
               // TAB 2: REPORTS & COMPREHENSIVE AUDIT LOGS
               // ===============================================
@@ -2650,7 +2939,7 @@ export default function StaffConsole() {
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800/60 pb-3">
                       <div>
                         <h3 className="text-xs font-black text-white uppercase tracking-wider">Historical Receipts Explorer</h3>
-                        <p className="text-[8px] text-slate-500 font-mono">Query audit trail database of Sizzlr receipts</p>
+                        <p className="text-[8px] text-slate-500 font-mono">Query audit trail database of Dinemitras receipts</p>
                       </div>
                       <div className="relative">
                         <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -2751,7 +3040,7 @@ export default function StaffConsole() {
                                     {l.action}
                                   </span>
                                 </div>
-                                <p className="text-slate-450 text-[9px]">Printer: {l.printerType} ({l.receiptWidth})</p>
+                                <p className="text-slate-455 text-[9px]">Printer: {l.printerType} ({l.receiptWidth})</p>
                                 <p className="text-slate-600 text-[8px]">{new Date(l.timestamp).toLocaleTimeString()}</p>
                               </div>
                             </div>
@@ -2762,6 +3051,497 @@ export default function StaffConsole() {
 
                 </div>
 
+              </div>
+            ) : posTab === ('offline' as any) ? (
+              // ===============================================
+              // TAB 3: OFFLINE MANAGER DASHBOARD
+              // ===============================================
+              <div className="bg-[#11131e]/80 border border-slate-800/80 rounded-2xl p-6 shadow-xl space-y-6 max-w-lg mx-auto font-sans">
+                <div className="border-b border-slate-800/60 pb-3 flex items-center justify-between">
+                  <div>
+                    <h3 className="text-sm font-black text-white uppercase tracking-wider">POS Offline Manager Dashboard</h3>
+                    <p className="text-[9px] text-slate-505 font-mono">Control local database caching and synchronization</p>
+                  </div>
+                  <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-955 border border-slate-850">
+                    <div className={`w-2 h-2 rounded-full ${isOffline ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'}`} />
+                    <span className="text-[9px] font-mono font-bold uppercase tracking-wider text-slate-350">
+                      {isOffline ? 'OFFLINE' : 'ONLINE'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="bg-slate-950/80 p-4 rounded-xl border border-slate-900 space-y-1 shadow-inner">
+                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block font-mono">Pending Bills</span>
+                    <span className="text-xl font-black text-white block">{pendingBillsCount}</span>
+                  </div>
+                  <div className="bg-slate-950/80 p-4 rounded-xl border border-slate-900 space-y-1 shadow-inner">
+                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block font-mono">Pending Orders</span>
+                    <span className="text-xl font-black text-white block">{offlinePendingOrdersCount}</span>
+                  </div>
+                  <div className="bg-slate-955/80 p-4 rounded-xl border border-slate-900 space-y-1 shadow-inner">
+                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block font-mono">Storage Used</span>
+                    <span className="text-xl font-black text-amber-400 block">{storageUsed}</span>
+                  </div>
+                  <div className="bg-slate-955/80 p-4 rounded-xl border border-slate-900 space-y-1 shadow-inner">
+                    <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block font-mono">Last Database Sync</span>
+                    <span className="text-[11px] font-bold text-slate-300 block mt-1 leading-tight">{lastSyncTime}</span>
+                  </div>
+                </div>
+
+                <div className="pt-2 space-y-3">
+                  <button
+                    disabled={isSyncing || isOffline || (pendingBillsCount + offlinePendingOrdersCount === 0)}
+                    onClick={async () => {
+                      await triggerManualSync();
+                    }}
+                    className={`w-full py-3 rounded-xl text-xs font-black uppercase tracking-widest flex items-center justify-center gap-2 cursor-pointer shadow transition active:scale-98 ${
+                      isSyncing
+                        ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'
+                        : isOffline
+                        ? 'bg-slate-900 text-slate-500 border border-slate-850 cursor-not-allowed'
+                        : (pendingBillsCount + offlinePendingOrdersCount === 0)
+                        ? 'bg-slate-900 text-slate-500 border border-slate-850 cursor-not-allowed'
+                        : 'bg-emerald-500 hover:bg-emerald-600 text-slate-955 hover:shadow-lg'
+                    }`}
+                  >
+                    {isSyncing ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin text-slate-500" />
+                        <span>Sync in Progress... Please wait...</span>
+                      </>
+                    ) : isOffline ? (
+                      <span>Internet Required to Sync</span>
+                    ) : (
+                      <>
+                        <RefreshCw className="w-4 h-4 text-slate-950" />
+                        <span>Sync Pending Data</span>
+                      </>
+                    )}
+                  </button>
+                  
+                  {isOffline && (
+                    <p className="text-[9.5px] text-slate-500 font-medium leading-normal text-center whitespace-pre-line italic">
+                      Pending transactions are securely stored locally in browser IndexedDB.
+                      Please check your internet connection before attempting to sync.
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              // ===============================================
+              // TAB 4: LOCAL PRINTER SETUP PANEL
+              // ===============================================
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start max-w-5xl mx-auto font-sans text-slate-105 animate-fade-in">
+                {/* Left Side: Configuration form (Cols 7) */}
+                <div className="lg:col-span-7 bg-[#11131e]/80 border border-slate-800/80 rounded-2xl p-6 shadow-xl space-y-6">
+                  <div className="border-b border-slate-800/60 pb-3 flex items-center justify-between">
+                    <div>
+                      <h3 className="text-sm font-black text-white uppercase tracking-wider">Local Printer Terminal Setup</h3>
+                      <p className="text-[9px] text-slate-500 font-mono">Each cashier station configures its own local hardware</p>
+                    </div>
+                    <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-850">
+                      <div className={`w-2 h-2 rounded-full ${
+                        localPrinterSettings.status === 'Connected' ? 'bg-emerald-500 animate-pulse' :
+                        localPrinterSettings.status === 'Disconnected' ? 'bg-slate-550' : 'bg-rose-500 animate-ping'
+                      }`} />
+                      <span className="text-[9.5px] font-mono font-bold uppercase tracking-wider text-slate-300">
+                        {localPrinterSettings.status}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 1. Connection settings */}
+                  <div className="space-y-3">
+                    <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block font-mono">1. Connection Type</span>
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setLocalPrinterSettings(prev => ({ ...prev, connectionType: 'usb' }))}
+                        className={`py-3 rounded-xl border text-xs font-black uppercase tracking-wider cursor-pointer transition ${
+                          localPrinterSettings.connectionType === 'usb'
+                            ? 'bg-amber-500 border-amber-500 text-slate-955'
+                            : 'bg-slate-955 border-slate-850 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        USB Connected Printer
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLocalPrinterSettings(prev => ({ ...prev, connectionType: 'lan' }))}
+                        className={`py-3 rounded-xl border text-xs font-black uppercase tracking-wider cursor-pointer transition ${
+                          localPrinterSettings.connectionType === 'lan'
+                            ? 'bg-amber-500 border-amber-500 text-slate-955'
+                            : 'bg-slate-955 border-slate-850 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Network (LAN) Printer
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 2. Printer Details */}
+                  <div className="space-y-4">
+                    <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block font-mono">2. Printer Information</span>
+                    <div className="grid grid-cols-2 gap-4">
+                      <div className="col-span-2 md:col-span-1">
+                        <label className="text-[10px] text-slate-455 font-bold uppercase block mb-1">Printer Name</label>
+                        <input
+                          type="text"
+                          value={localPrinterSettings.printerName}
+                          onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, printerName: e.target.value }))}
+                          placeholder="e.g. XP-80 Thermal Printer"
+                          className="w-full bg-slate-955 border border-slate-850 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-amber-500 font-mono"
+                        />
+                      </div>
+                      
+                      <div>
+                        <label className="text-[10px] text-slate-455 font-bold uppercase block mb-1">Paper Size</label>
+                        <div className="grid grid-cols-2 gap-2 bg-slate-955 p-1 rounded-xl border border-slate-850 select-none">
+                          <button
+                            type="button"
+                            onClick={() => setLocalPrinterSettings(prev => ({ ...prev, paperSize: '58mm' }))}
+                            className={`py-1.5 rounded-lg text-[10px] font-black uppercase cursor-pointer transition ${
+                              localPrinterSettings.paperSize === '58mm'
+                                ? 'bg-slate-800 text-white shadow'
+                                : 'text-slate-455 hover:text-white'
+                            }`}
+                          >
+                            58mm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setLocalPrinterSettings(prev => ({ ...prev, paperSize: '80mm' }))}
+                            className={`py-1.5 rounded-lg text-[10px] font-black uppercase cursor-pointer transition ${
+                              localPrinterSettings.paperSize === '80mm'
+                                ? 'bg-slate-800 text-white shadow'
+                                : 'text-slate-455 hover:text-white'
+                            }`}
+                          >
+                            80mm
+                          </button>
+                        </div>
+                      </div>
+
+                      {localPrinterSettings.connectionType === 'lan' && (
+                        <>
+                          <div>
+                            <label className="text-[10px] text-slate-455 font-bold uppercase block mb-1">IP Address</label>
+                            <input
+                              type="text"
+                              value={localPrinterSettings.ipAddress}
+                              onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, ipAddress: e.target.value }))}
+                              placeholder="e.g. 192.168.1.100"
+                              className="w-full bg-slate-955 border border-slate-850 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-amber-500 font-mono"
+                            />
+                          </div>
+                          
+                          <div>
+                            <label className="text-[10px] text-slate-455 font-bold uppercase block mb-1">Port</label>
+                            <input
+                              type="text"
+                              value={localPrinterSettings.port}
+                              onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, port: e.target.value }))}
+                              placeholder="e.g. 9100"
+                              className="w-full bg-slate-955 border border-slate-850 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-amber-500 font-mono"
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 3. Printer Options */}
+                  <div className="space-y-3">
+                    <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest block font-mono">3. Output Settings & Options</span>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="flex items-center justify-between bg-slate-955 border border-slate-855 px-3 py-2.5 rounded-xl">
+                        <div className="flex flex-col">
+                          <span className="text-[10px] text-white font-extrabold uppercase">Auto Print receipts</span>
+                          <span className="text-[8px] text-slate-550">Print immediately on checkout</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={localPrinterSettings.autoPrint}
+                          onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, autoPrint: e.target.checked }))}
+                          className="w-4 h-4 text-amber-500 rounded focus:ring-amber-500 bg-slate-900 border-slate-800 border"
+                        />
+                      </div>
+                      
+                      <div className="flex items-center justify-between bg-slate-955 border border-slate-855 px-3 py-2.5 rounded-xl">
+                        <div className="flex flex-col">
+                          <span className="text-[10px] text-white font-extrabold uppercase">Print GST Details</span>
+                          <span className="text-[8px] text-slate-555">Show GSTIN and FSSAI numbers</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={localPrinterSettings.printGst}
+                          onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, printGst: e.target.checked }))}
+                          className="w-4 h-4 text-amber-500 rounded focus:ring-amber-500 bg-slate-900 border-slate-800 border"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between bg-slate-955 border border-slate-855 px-3 py-2.5 rounded-xl">
+                        <div className="flex flex-col">
+                          <span className="text-[10px] text-white font-extrabold uppercase">Print Logo</span>
+                          <span className="text-[8px] text-slate-555">Show brand logo on header</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={localPrinterSettings.printLogo}
+                          onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, printLogo: e.target.checked }))}
+                          className="w-4 h-4 text-amber-500 rounded focus:ring-amber-500 bg-slate-900 border-slate-800 border"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between bg-slate-955 border border-slate-855 px-3 py-2.5 rounded-xl">
+                        <div className="flex flex-col">
+                          <span className="text-[10px] text-white font-extrabold uppercase">Print QR Code</span>
+                          <span className="text-[8px] text-slate-555">Add payment QR code to bottom</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={localPrinterSettings.printQr}
+                          onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, printQr: e.target.checked }))}
+                          className="w-4 h-4 text-amber-500 rounded focus:ring-amber-500 bg-slate-900 border-slate-800 border"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between bg-slate-955 border border-slate-855 px-3 py-2 rounded-xl col-span-1 md:col-span-2">
+                        <div className="flex flex-col">
+                          <span className="text-[10px] text-white font-extrabold uppercase">Number of receipt copies</span>
+                          <span className="text-[8px] text-slate-555">Quantity of tickets sent to printer buffer</span>
+                        </div>
+                        <input
+                          type="number"
+                          min="1"
+                          max="5"
+                          value={localPrinterSettings.copies}
+                          onChange={(e) => setLocalPrinterSettings(prev => ({ ...prev, copies: Math.max(1, parseInt(e.target.value) || 1) }))}
+                          className="bg-slate-900 border border-slate-855 rounded-lg px-2 py-1 text-xs text-white outline-none w-14 text-center font-mono focus:border-amber-500 border"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Simulated Printer Status Selection */}
+                  <div className="space-y-2 border-t border-slate-800/50 pt-4">
+                    <span className="text-[9px] font-bold text-slate-505 uppercase tracking-widest block font-mono">Test Hardware Diagnostics</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[9.5px] text-slate-405">Simulate State:</span>
+                      {['Connected', 'Disconnected', 'Printing', 'Offline', 'Paper Out', 'Error'].map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setLocalPrinterSettings(prev => ({ ...prev, status: st as any }))}
+                          className={`px-2.5 py-1 rounded-lg text-[9px] font-black uppercase transition border cursor-pointer ${
+                            localPrinterSettings.status === st
+                              ? 'bg-indigo-550/15 border-indigo-500 text-indigo-400 shadow-sm'
+                              : 'bg-slate-955 border-slate-850 text-slate-500 hover:text-slate-355'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Actions Row */}
+                  <div className="border-t border-slate-800/60 pt-4 flex flex-wrap gap-2.5 justify-end text-[10px] font-black uppercase tracking-wider">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsScanning(true);
+                        setScannedPrinters([]);
+                        setTimeout(() => {
+                          setIsScanning(false);
+                          if (localPrinterSettings.connectionType === 'usb') {
+                            setScannedPrinters(['XP-80 Standard USB Printer (Discovered)', 'ESC/POS Mini 58mm Receipt Printer']);
+                          } else {
+                            setScannedPrinters(['XP-80 Net printer @ 192.168.1.100', 'Kitchen Order Lan Printer @ 192.168.1.101']);
+                          }
+                          addSystemNotification("🔍 Discovered 2 local printers.");
+                        }, 1500);
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-slate-955 hover:bg-slate-900 border border-slate-855 hover:border-slate-700 text-slate-355 flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      {isScanning ? (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-500" />
+                          <span>Scanning...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Search className="w-3.5 h-3.5" />
+                          <span>Scan Printers</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalPrinterSettings(prev => ({ ...prev, status: 'Connected' }));
+                        addSystemNotification("🔌 Connected to default printer.");
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-855 text-emerald-450 hover:bg-emerald-500/10 transition cursor-pointer"
+                    >
+                      Connect
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalPrinterSettings(prev => ({ ...prev, status: 'Disconnected' }));
+                        addSystemNotification("🔌 Disconnected printer.");
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-855 text-rose-455 hover:bg-rose-500/10 transition cursor-pointer"
+                    >
+                      Disconnect
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={localPrinterSettings.status !== 'Connected'}
+                      onClick={() => {
+                        addBillPrintLog('TEST-PAGE', 'print').then();
+                        setPrintAnimation(true);
+                        setTimeout(() => setPrintAnimation(false), 4000);
+                        addSystemNotification("📄 Sending self-test print page.");
+                      }}
+                      className={`px-4 py-2.5 rounded-xl border flex items-center gap-1.5 transition cursor-pointer ${
+                        localPrinterSettings.status === 'Connected'
+                          ? 'bg-slate-905 border-slate-855 text-indigo-400 hover:bg-indigo-500/10'
+                          : 'bg-slate-955 border-slate-900 text-slate-600 cursor-not-allowed'
+                      }`}
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Test Print</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem('cashier_printer_settings', JSON.stringify(localPrinterSettings));
+                        addSystemNotification("💾 Local Cashier printer settings saved successfully!");
+                      }}
+                      className="px-5 py-2.5 rounded-xl bg-amber-500 text-slate-955 hover:bg-amber-400 transition cursor-pointer shadow-lg shadow-amber-500/5"
+                    >
+                      Save Settings
+                    </button>
+                  </div>
+
+                  {scannedPrinters.length > 0 && (
+                    <div className="border-t border-slate-800/50 pt-4 space-y-2 animate-fade-in">
+                      <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest block font-mono">Discovered Local Hardware Interfaces</span>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10px] font-mono text-slate-355">
+                        {scannedPrinters.map((p, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => {
+                              const name = p.split(' (')[0].split(' @')[0];
+                              setLocalPrinterSettings(prev => ({
+                                ...prev,
+                                printerName: name,
+                                ipAddress: p.includes('@ ') ? p.split('@ ')[1] : prev.ipAddress
+                              }));
+                              addSystemNotification(`🎯 Selected: ${name}`);
+                            }}
+                            className="bg-slate-955 border border-slate-855 hover:border-slate-700 p-2.5 rounded-xl text-left cursor-pointer transition flex items-center justify-between"
+                          >
+                            <span>{p}</span>
+                            <span className="text-[8px] text-amber-500 font-extrabold uppercase animate-pulse">Select</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Right Side: Receipt Self-Test Preview (Cols 5) */}
+                <div className="lg:col-span-5 bg-slate-950 border border-slate-900 rounded-2xl p-5 shadow-2xl relative overflow-hidden bg-[radial-gradient(#11131.5px,transparent_1.5px)] [background-size:24px_24px]">
+                  <div className="bg-gradient-to-b from-slate-800 to-slate-900 h-6 rounded-t-xl border-t border-slate-700 border-x border-slate-855 flex items-center justify-between px-4 shadow-inner relative z-25">
+                    <div className="w-16 h-1 bg-slate-955 rounded-full mx-auto shadow" />
+                    <span className="text-[7px] text-slate-550 font-mono absolute left-4">ESC/POS SLOT</span>
+                    <span className={`text-[7px] font-mono absolute right-4 animate-pulse ${
+                      localPrinterSettings.status === 'Connected' ? 'text-emerald-400' : 'text-rose-500 font-bold'
+                    }`}>
+                      ● {localPrinterSettings.status.toUpperCase()}
+                    </span>
+                  </div>
+
+                  <div className="p-4 bg-slate-950 border-x border-b border-slate-900 rounded-b-xl max-h-[500px] overflow-y-auto">
+                    <div className={`${printAnimation ? 'animate-print-feed border-b border-dashed border-red-500/30' : ''} transition-all duration-1000`}>
+                      <div
+                        className={`mx-auto bg-[#faf8ee] text-slate-900 p-5 shadow-2xl font-mono text-[10px] ${
+                          localPrinterSettings.paperSize === '58mm' ? 'max-w-[260px]' : 'max-w-[340px]'
+                        }`}
+                        style={{ boxShadow: '0 10px 30px rgba(0,0,0,0.5)' }}
+                      >
+                        {localPrinterSettings.printLogo && (
+                          <div className="text-center mb-2">
+                            <span className="border-2 border-slate-900 font-black px-2 py-0.5 rounded text-[11px] uppercase tracking-wider select-none">DINEMITRAS</span>
+                          </div>
+                        )}
+                        
+                        <div className="text-center space-y-0.5 border-b border-dashed border-slate-400 pb-2 mb-2">
+                          <h4 className="font-black uppercase text-[11px] tracking-tight">{activeRest.name}</h4>
+                          <p className="text-[8px] text-slate-555">Local Cashier Station Printer Test</p>
+                        </div>
+
+                        <div className="space-y-0.5 border-b border-dashed border-slate-300 pb-2 mb-2 text-[9px]">
+                          <div className="flex justify-between">
+                            <span>TERMINAL:</span>
+                            <span className="font-bold">CASHIER-STATION-01</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>INTERFACE:</span>
+                            <span className="font-bold">{localPrinterSettings.connectionType.toUpperCase()} ({localPrinterSettings.paperSize})</span>
+                          </div>
+                          {localPrinterSettings.connectionType === 'lan' && (
+                            <div className="flex justify-between">
+                              <span>IP ADDRESS:</span>
+                              <span className="font-bold">{localPrinterSettings.ipAddress}:{localPrinterSettings.port}</span>
+                            </div>
+                          )}
+                          <div className="flex justify-between">
+                            <span>PRINTER STAT:</span>
+                            <span className={`font-bold ${localPrinterSettings.status === 'Connected' ? 'text-emerald-600' : 'text-rose-600'}`}>{localPrinterSettings.status}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>DATE:</span>
+                            <span>{new Date().toLocaleString()}</span>
+                          </div>
+                        </div>
+
+                        <div className="text-center font-bold border-b border-dashed border-slate-300 pb-2 mb-2 text-[9px] uppercase tracking-wide">
+                          *** SELF-TEST PAGE PRINTED ***
+                        </div>
+
+                        {localPrinterSettings.printGst && (
+                          <div className="text-[8.5px] text-slate-555 border-b border-dashed border-slate-300 pb-2 mb-2 space-y-0.5">
+                            <p>GSTIN: {activeRest.gstin || '27AAAAA1111A1Z1'}</p>
+                            <p>FSSAI: {activeRest.fssai || '10020011000123'}</p>
+                          </div>
+                        )}
+
+                        <div className="text-center text-[8.5px] text-slate-500 leading-normal italic whitespace-pre-line">
+                          {activeRest.receiptFooter || "Hardware connection is fully functional.\nThank you!"}
+                        </div>
+
+                        {localPrinterSettings.printQr && (
+                          <div className="flex flex-col items-center justify-center pt-2 border-t border-dashed border-slate-350 mt-2 space-y-1">
+                            <div className="w-12 h-12 border border-slate-300 p-1 bg-white flex items-center justify-center font-bold">
+                              <div className="w-full h-full bg-slate-900" style={{ backgroundImage: 'radial-gradient(circle, #fff 10%, transparent 11%)', backgroundSize: '4px 4px' }} />
+                            </div>
+                            <span className="text-[7.5px] text-slate-450 uppercase font-mono mt-0.5">Diagnostic QR Link</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -3154,6 +3934,66 @@ export default function StaffConsole() {
            </div>
          )}
           </>
+        )}
+
+        {/* Conflict Resolution Modal */}
+        {activeConflict && (
+          <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4 backdrop-blur-sm animate-fade-in font-sans">
+            <div className="bg-[#11131e] border border-rose-500/30 p-6 rounded-2xl w-full max-w-lg space-y-4 shadow-2xl relative">
+              <div className="space-y-1 text-center border-b border-slate-800 pb-3">
+                <AlertCircle className="w-8 h-8 text-amber-500 mx-auto animate-bounce" />
+                <h3 className="text-sm font-black text-white uppercase tracking-wider">Table Session Conflict Detected</h3>
+                <p className="text-[10px] text-slate-400 font-mono">Table {activeConflict.tableNumber} modified on another device while offline.</p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 text-xs font-mono">
+                <div className="bg-slate-950/80 p-3 rounded-xl border border-slate-900 space-y-2">
+                  <span className="text-[9px] font-bold text-rose-400 uppercase tracking-wider block">Local (Offline)</span>
+                  <div className="space-y-1 text-[10px] text-slate-350">
+                    <p>Customer: <strong>{activeConflict.localSession.customerName}</strong></p>
+                    <p>Orders: <strong>{activeConflict.localOrders.length} orders</strong></p>
+                    <p>Total: <strong>{formatIndianCurrency(activeConflict.localOrders.reduce((sum, o) => sum + o.totalAmount, 0), activeRest.currency)}</strong></p>
+                  </div>
+                </div>
+                
+                <div className="bg-slate-950/80 p-3 rounded-xl border border-slate-900 space-y-2">
+                  <span className="text-[9px] font-bold text-emerald-400 uppercase tracking-wider block">Server (Online)</span>
+                  <div className="space-y-1 text-[10px] text-slate-355">
+                    <p>Customer: <strong>{activeConflict.serverSession.customer_name}</strong></p>
+                    <p>Orders: <strong>{activeConflict.serverOrders.length} orders</strong></p>
+                    <p>Total: <strong>{formatIndianCurrency(activeConflict.serverOrders.reduce((sum, o) => sum + o.grand_total, 0), activeRest.currency)}</strong></p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-2 text-[10px] font-black uppercase tracking-wider">
+                <button
+                  onClick={() => resolveConflict('merge')}
+                  className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2.5 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer shadow transition active:scale-98"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  <span>Merge Orders (Combine items into server session)</span>
+                </button>
+                
+                <button
+                  onClick={() => resolveConflict('keepServer')}
+                  className="w-full bg-slate-800 hover:bg-slate-755 text-slate-200 py-2.5 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer border border-slate-700 transition active:scale-98"
+                >
+                  <X className="w-3.5 h-3.5 text-rose-500" />
+                  <span>Discard Local changes (Keep Server version)</span>
+                </button>
+                
+                <button
+                  onClick={() => {
+                    window.dispatchEvent(new CustomEvent('clear_active_conflict'));
+                  }}
+                  className="w-full bg-slate-900 hover:bg-slate-950 text-slate-455 py-2.5 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer border border-slate-850 transition active:scale-98"
+                >
+                  <span>Review Manually (Pause sync for this table)</span>
+                </button>
+              </div>
+            </div>
+          </div>
         )}
        </div>
     </div>

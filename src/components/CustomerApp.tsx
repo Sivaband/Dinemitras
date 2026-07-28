@@ -32,7 +32,7 @@ import {
   Camera
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { MenuItem, RestaurantStatus, ServiceRequestType, OrderStatus, formatIndianCurrency } from '../types';
+import { MenuItem, RestaurantStatus, ServiceRequestType, OrderStatus, formatIndianCurrency, UserRole } from '../types';
 
 export default function CustomerApp() {
   const {
@@ -63,7 +63,8 @@ export default function CustomerApp() {
     selectedTableId,
     feedbacks,
     isQrModalOpen,
-    setIsQrModalOpen
+    setIsQrModalOpen,
+    currentUser
   } = useAppState();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -108,6 +109,37 @@ export default function CustomerApp() {
     );
   }
 
+  // Return to admin/staff console helper
+  const getReturnPath = () => {
+    if (!currentUser) return '/';
+    if (currentUser.role === UserRole.SUPER_ADMIN) return '/dashboard';
+    if (currentUser.role === UserRole.RESTAURANT_ADMIN) return '/dashboard';
+    if (currentUser.role === UserRole.MANAGER) return '/dashboard';
+    if (currentUser.role === UserRole.CASHIER) return '/tables';
+    if (currentUser.role === UserRole.KITCHEN || currentUser.role === UserRole.WAITER) return '/orders';
+    return '/dashboard';
+  };
+
+  const handleReturnToConsole = () => {
+    window.history.pushState(null, '', getReturnPath());
+    window.dispatchEvent(new Event('popstate'));
+  };
+
+  const renderReturnBanner = () => {
+    if (!currentUser) return null;
+    return (
+      <div className="bg-amber-500 text-slate-950 px-4 py-2 text-xs font-bold flex items-center justify-between shrink-0 select-none shadow-md z-50">
+        <span>Logged in as <strong>{currentUser.fullName}</strong> ({currentUser.role.replace('_', ' ').toUpperCase()})</span>
+        <button
+          onClick={handleReturnToConsole}
+          className="bg-slate-950 text-white font-extrabold px-3 py-1 rounded-lg hover:bg-slate-900 transition-colors duration-150 cursor-pointer shadow-sm text-[10px]"
+        >
+          Return to Console &rarr;
+        </button>
+      </div>
+    );
+  };
+
   // Colors
   const pColor = activeRest.primaryColor || '#F59E0B';
   const aColor = activeRest.accentColor || '#10B981';
@@ -139,6 +171,7 @@ export default function CustomerApp() {
 
     return (
       <div className="flex-1 bg-[#0a0a0d] text-slate-100 flex flex-col h-full overflow-y-auto">
+        {renderReturnBanner()}
         {/* Banner with Restaurant Details */}
         <div className="h-44 relative shrink-0">
           <img
@@ -184,7 +217,7 @@ export default function CustomerApp() {
                 <p className="text-xs text-white mt-0.5 mb-2.5">
                   Welcome to <strong>{activeBranch?.name || 'Main Branch'}</strong>, Table <strong>{activeTable?.tableNumber || '01'}</strong>
                 </p>
-                <button
+                {/* <button
                   type="button"
                   id="customer_scan_table_camera"
                   onClick={() => setIsQrModalOpen(true)}
@@ -192,7 +225,7 @@ export default function CustomerApp() {
                 >
                   <Camera className="w-3.5 h-3.5" />
                   <span>Scan Table QR Code</span>
-                </button>
+                </button> */}
               </div>
 
               <div>
@@ -339,7 +372,7 @@ export default function CustomerApp() {
 
   return (
     <div className="flex-1 bg-[#090a0f] text-slate-100 flex flex-col h-full relative overflow-hidden">
-      
+      {renderReturnBanner()}
       {/* 2.1 Customer Header */}
       <header className="bg-[#11131e] px-4 py-3 border-b border-slate-800 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
@@ -654,7 +687,7 @@ export default function CustomerApp() {
           </button>
         ) : (
           <div className="text-[10px] text-slate-500 font-mono text-right flex flex-col justify-center">
-            <span>Free Wifi: <strong>Sizzlr_Guest</strong></span>
+            <span>Free Wifi: <strong>Dinemitras_Guest</strong></span>
             <span>Scan, Order, Repeat</span>
           </div>
         )}

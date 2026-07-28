@@ -99,7 +99,7 @@ export default function DeviceSimulator({
           </div>
           <div>
             <div className="flex items-center gap-1.5">
-              <span className="font-bold tracking-tight text-white text-base">Sizzlr QR</span>
+              <span className="font-bold tracking-tight text-white text-base">Dinemitras QR</span>
               <span className="bg-amber-500/10 text-amber-400 border border-amber-500/20 text-[9px] px-1.5 py-0.5 rounded-full font-mono uppercase font-semibold">
                 Multi-Tenant RLS
               </span>

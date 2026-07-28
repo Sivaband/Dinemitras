@@ -192,7 +192,7 @@ function AppContent() {
       )} */}
 
       {/* Conditional Layout Routing */}
-      {currentUser ? (
+      {currentUser && !isMenuRoute ? (
         // LOGGED-IN EXPERIENCE (Full screen, no simulators)
         <div className="flex-1 flex flex-col h-screen overflow-hidden">
           <div className="flex-1 overflow-hidden relative flex flex-col">
