@@ -7,6 +7,7 @@ export enum RestaurantStatus {
   APPROVED = 'approved',
   PENDING = 'pending',
   SUSPENDED = 'suspended',
+  REJECTED = 'rejected',
 }
 
 export enum SubscriptionPlan {
@@ -44,6 +45,29 @@ export interface Restaurant {
   gstin?: string;
   fssai?: string;
   waiterCanAddItems?: boolean;
+  registrationNumber?: string;
+  registeredAt?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  approvalNotes?: string;
+  rejectedBy?: string;
+  rejectedAt?: string;
+  rejectionReason?: string;
+  suspendedBy?: string;
+  suspendedAt?: string;
+  suspensionReason?: string;
+  internalNotes?: string;
+  deletedAt?: string;
+  deletedBy?: string;
+  businessType?: string;
+}
+
+export interface RestaurantAccess {
+  allowed: boolean;
+  status: 'pending' | 'approved' | 'rejected' | 'suspended';
+  reason: string;
+  updatedAt?: string;
+  updatedBy?: string;
 }
 
 export interface Branch {
@@ -55,6 +79,10 @@ export interface Branch {
   isActive: boolean;
   is_default?: boolean;
   isDefault?: boolean;
+  qrMultiDeviceEnabled?: boolean;
+  qrMaxDevicesPerTable?: number | null;
+  qrCustomerSessionTimeoutMinutes?: number;
+  qrMenuLoadingStrategy?: 'fresh' | 'cache_refresh';
 }
 
 export enum TableStatus {
@@ -178,6 +206,7 @@ export interface Order {
   addedBy?: string;
   addedByRole?: UserRole;
   source?: string;
+  customerSessionId?: string | null;
 }
 
 export enum ServiceRequestType {
@@ -325,6 +354,30 @@ export interface Receipt {
   items: { name: string; quantity: number; unitPrice: number; total: number }[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CustomerSession {
+  id: string;
+  tableSessionId: string;
+  restaurantId: string;
+  branchId: string;
+  tableId: string;
+  deviceToken: string;
+  customerName: string | null;
+  customerPhone: string | null;
+  createdAt: string;
+  lastSeenAt: string;
+  status: 'active' | 'inactive';
+}
+
+export interface DbWaiterRequest {
+  id: string;
+  session_id: string;
+  customer_session_id: string | null;
+  type: 'Call Waiter' | 'Water' | 'Tissue' | 'Bill';
+  status: 'pending' | 'resolved';
+  requested_at: string;
+  completed_at: string | null;
 }
 
 export function getAuthorizedModulesForRole(role: UserRole): string[] {

@@ -6,6 +6,7 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAppState } from '../state';
+import { AdminPaymentSettingsScreen } from '../presentation/payment/AdminPaymentSettingsScreen';
 import {
   TrendingUp,
   Sliders,
@@ -51,7 +52,7 @@ import {
   CategoryShareChart,
   PeakHoursChart
 } from './DashboardCharts';
-import { Restaurant, MenuCategory, MenuItem, Coupon, Banner, UserRole, formatIndianCurrency, RestaurantTable, TableStatus } from '../types';
+import { Restaurant, MenuCategory, MenuItem, Coupon, Banner, UserRole, formatIndianCurrency, RestaurantTable, TableStatus, ReceiptStatus, OrderStatus, ServiceRequestType } from '../types';
 import AuthPortal from './AuthPortal';
 import { useEmployeeViewModel } from '../viewmodels/EmployeeViewModel';
 import { APP_CONFIG } from '../config/app';
@@ -83,6 +84,7 @@ export default function AdminDashboard() {
     adminUpdateBranch,
     adminDeleteBranch,
     branches,
+    selectedBranchId,
     addSystemNotification,
     setSelectedRestaurantId,
     currentUser,
@@ -91,7 +93,12 @@ export default function AdminDashboard() {
     users,
     addStaffMember,
     updateStaffMember,
-    deleteStaffMember
+    deleteStaffMember,
+    adminUpdateBranchQrSettings,
+    receipts,
+    customerSessions,
+    waiterRequests,
+    tableSessions
   } = useAppState();
 
   if (!currentUser || currentUser.role !== UserRole.RESTAURANT_ADMIN || currentUser.onboardingStep < 5) {
@@ -110,6 +117,12 @@ export default function AdminDashboard() {
   };
 
   const [activeTab, setActiveTab] = useState<'analytics' | 'branches' | 'menu' | 'qr' | 'staff' | 'offers' | 'settings'>(getInitialTab);
+
+  // Real-time production dashboard states
+  const [dashboardBranchFilter, setDashboardBranchFilter] = useState<string>('all');
+  const [dashboardDateRange, setDashboardDateRange] = useState<string>('today');
+  const [customStartDate, setCustomStartDate] = useState<string>('');
+  const [customEndDate, setCustomEndDate] = useState<string>('');
 
   React.useEffect(() => {
     const handlePopState = () => {
@@ -250,8 +263,9 @@ export default function AdminDashboard() {
   const [isBannerModalOpen, setIsBannerModalOpen] = useState(false);
   const [bannerError, setBannerError] = useState('');
 
-  const activeRest = restaurants.find((r) => r.id === selectedRestaurantId) || restaurants[0] || ({
-    id: selectedRestaurantId,
+  const currentRestaurantId = currentUser?.restaurantId || selectedRestaurantId;
+  const activeRest = restaurants.find((r) => r.id === currentRestaurantId) || restaurants[0] || ({
+    id: currentRestaurantId,
     name: 'Loading...',
     description: '',
     cuisine: 'Multi-Cuisine',
@@ -325,15 +339,333 @@ export default function AdminDashboard() {
       setBillingFssai(activeRest.fssai || '');
     }
   }, [activeRest?.id]);
-  const restCategories = menuCategories.filter((c) => c.restaurantId === selectedRestaurantId);
-  const restMenu = menuItems.filter((i) => i.restaurantId === selectedRestaurantId);
-  const restOrders = orders.filter((o) => o.restaurantId === selectedRestaurantId);
-  const restCoupons = coupons.filter((c) => c.restaurantId === selectedRestaurantId);
-  const restBanners = banners.filter((b) => b.restaurantId === selectedRestaurantId);
 
-  // Active metrics
-  const totalRevenue = restOrders.reduce((acc, o) => acc + (o.status !== 'cancelled' ? o.totalAmount : 0), 0);
-  const avgOrderVal = restOrders.length > 0 ? totalRevenue / restOrders.length : 0;
+  const activeBranch = restBranches[0] || branches.find(b => b.id === selectedBranchId);
+
+  const [qrMultiDeviceEnabled, setQrMultiDeviceEnabled] = useState(true);
+  const [qrMaxDevicesPerTable, setQrMaxDevicesPerTable] = useState<number | null>(5);
+  const [qrCustomerSessionTimeoutMinutes, setQrCustomerSessionTimeoutMinutes] = useState(30);
+  const [qrMenuLoadingStrategy, setQrMenuLoadingStrategy] = useState<'fresh' | 'cache_refresh'>('fresh');
+  const [saveQrSuccess, setSaveQrSuccess] = useState(false);
+
+  React.useEffect(() => {
+    if (activeBranch) {
+      setQrMultiDeviceEnabled(activeBranch.qrMultiDeviceEnabled !== false);
+      setQrMaxDevicesPerTable(activeBranch.qrMaxDevicesPerTable !== undefined && activeBranch.qrMaxDevicesPerTable !== null ? activeBranch.qrMaxDevicesPerTable : 5);
+      setQrCustomerSessionTimeoutMinutes(activeBranch.qrCustomerSessionTimeoutMinutes || 30);
+      setQrMenuLoadingStrategy(activeBranch.qrMenuLoadingStrategy || 'fresh');
+    }
+  }, [activeBranch]);
+
+  // Reusable formatter for Indian Rupees (INR)
+  const formatINR = (amount: number): string => {
+    const formatted = new Intl.NumberFormat('en-IN', {
+      maximumFractionDigits: 0
+    }).format(amount);
+    return `₹${formatted}`;
+  };
+
+  const restCategories = menuCategories.filter((c) => c.restaurantId === currentRestaurantId);
+  const restMenu = menuItems.filter((i) => i.restaurantId === currentRestaurantId);
+  const restOrders = orders.filter((o) => o.restaurantId === currentRestaurantId);
+  const restCoupons = coupons.filter((c) => c.restaurantId === currentRestaurantId);
+  const restBanners = banners.filter((b) => b.restaurantId === currentRestaurantId);
+  const restTables = tables.filter((t) => t.restaurantId === currentRestaurantId);
+  const restReceipts = receipts.filter((r) => r.restaurantId === currentRestaurantId);
+  const restWaiterRequests = waiterRequests.filter((w) => w.restaurantId === currentRestaurantId);
+  const restCustSessions = customerSessions.filter((cs) => cs.restaurantId === currentRestaurantId);
+
+  // 1. Branch-level filtering
+  const branchFilteredOrders = restOrders.filter(o => dashboardBranchFilter === 'all' || o.branchId === dashboardBranchFilter);
+  const branchFilteredTables = restTables.filter(t => dashboardBranchFilter === 'all' || t.branchId === dashboardBranchFilter);
+  const branchFilteredReceipts = restReceipts.filter(r => {
+    if (dashboardBranchFilter === 'all') return true;
+    const sess = tableSessions.find(s => s.id === r.sessionId);
+    return sess ? sess.branchId === dashboardBranchFilter : false;
+  });
+  const branchFilteredCustSessions = restCustSessions.filter(cs => dashboardBranchFilter === 'all' || cs.branchId === dashboardBranchFilter);
+  const branchFilteredWaiterRequests = restWaiterRequests.filter(w => dashboardBranchFilter === 'all' || w.branchId === dashboardBranchFilter);
+
+  // 2. Date-range filtering
+  const isDateInRange = (dateStr: string) => {
+    if (!dateStr) return false;
+    const date = new Date(dateStr);
+    const now = new Date();
+    
+    const getMidnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const targetMidnight = getMidnight(date);
+    const todayMidnight = getMidnight(now);
+
+    switch (dashboardDateRange) {
+      case 'today':
+        return targetMidnight.getTime() === todayMidnight.getTime();
+      case 'yesterday': {
+        const yesterday = new Date(todayMidnight);
+        yesterday.setDate(yesterday.getDate() - 1);
+        return targetMidnight.getTime() === yesterday.getTime();
+      }
+      case 'last_7_days': {
+        const sevenDaysAgo = new Date(todayMidnight);
+        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+        return targetMidnight.getTime() >= sevenDaysAgo.getTime() && targetMidnight.getTime() <= todayMidnight.getTime();
+      }
+      case 'last_30_days': {
+        const thirtyDaysAgo = new Date(todayMidnight);
+        thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+        return targetMidnight.getTime() >= thirtyDaysAgo.getTime() && targetMidnight.getTime() <= todayMidnight.getTime();
+      }
+      case 'this_month': {
+        return date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear();
+      }
+      case 'last_month': {
+        const lastMonth = new Date(now);
+        lastMonth.setMonth(lastMonth.getMonth() - 1);
+        return date.getMonth() === lastMonth.getMonth() && date.getFullYear() === lastMonth.getFullYear();
+      }
+      case 'custom': {
+        if (!customStartDate) return true;
+        const start = getMidnight(new Date(customStartDate));
+        const end = customEndDate ? getMidnight(new Date(customEndDate)) : todayMidnight;
+        return targetMidnight.getTime() >= start.getTime() && targetMidnight.getTime() <= end.getTime();
+      }
+      default:
+        return true;
+    }
+  };
+
+  const filteredOrders = branchFilteredOrders.filter(o => isDateInRange(o.createdAt));
+  const filteredReceipts = branchFilteredReceipts.filter(r => isDateInRange(r.createdAt));
+
+  // 3. Computed KPI Metrics
+  const totalRevenue = filteredReceipts.reduce((sum, r) => {
+    if (r.status === ReceiptStatus.PAID || r.status === ReceiptStatus.CLOSED) {
+      return sum + r.grandTotal;
+    }
+    return sum;
+  }, 0);
+
+  const ordersCount = filteredOrders.length;
+
+  const activeTablesCount = branchFilteredTables.filter(t => 
+    t.status === TableStatus.OCCUPIED || t.status === TableStatus.BILL_REQUESTED
+  ).length;
+  const totalTablesCount = branchFilteredTables.length;
+
+  const pendingBillsCount = branchFilteredWaiterRequests.filter(r => 
+    r.type === ServiceRequestType.REQUEST_BILL && r.status === 'pending'
+  ).length;
+
+  // Customers calculation
+  const filteredCustSessions = branchFilteredCustSessions.filter(cs => isDateInRange(cs.createdAt));
+  const totalCustomers = filteredCustSessions.length;
+
+  const deviceTokenSessionsMap: { [token: string]: any[] } = {};
+  restCustSessions.forEach(cs => {
+    if (!deviceTokenSessionsMap[cs.deviceToken]) {
+      deviceTokenSessionsMap[cs.deviceToken] = [];
+    }
+    deviceTokenSessionsMap[cs.deviceToken].push(cs);
+  });
+
+  let returningCustomers = 0;
+  let newCustomers = 0;
+
+  filteredCustSessions.forEach(cs => {
+    const allSessionsForDevice = deviceTokenSessionsMap[cs.deviceToken] || [];
+    const hasPrior = allSessionsForDevice.some(s => new Date(s.createdAt).getTime() < new Date(cs.createdAt).getTime());
+    if (hasPrior) {
+      returningCustomers++;
+    } else {
+      newCustomers++;
+    }
+  });
+
+  const completedOrders = filteredOrders.filter(o => o.status === OrderStatus.COMPLETED || o.status === OrderStatus.SERVED).length;
+  const cancelledOrders = filteredOrders.filter(o => o.status === OrderStatus.CANCELLED).length;
+  const avgOrderVal = completedOrders > 0 ? totalRevenue / completedOrders : 0;
+
+  // 4. Chart Aggregations
+  // 4.1 Sales Overview Chart Data
+  let salesChartData: { name: string; revenue: number }[] = [];
+  const today = new Date();
+  if (dashboardDateRange === 'today' || dashboardDateRange === 'yesterday') {
+    const hourlyData: { [hour: string]: number } = {};
+    for (let i = 9; i <= 22; i++) {
+      hourlyData[i.toString()] = 0;
+    }
+    filteredReceipts.forEach(r => {
+      if (r.status === ReceiptStatus.PAID || r.status === ReceiptStatus.CLOSED) {
+        const rDate = new Date(r.createdAt);
+        const hour = rDate.getHours().toString();
+        if (hourlyData[hour] !== undefined) {
+          hourlyData[hour] += r.grandTotal;
+        }
+      }
+    });
+    salesChartData = Object.entries(hourlyData).map(([hour, val]) => {
+      const h = parseInt(hour);
+      const displayName = h > 12 ? `${h - 12} PM` : h === 12 ? '12 PM' : `${h} AM`;
+      return { name: displayName, revenue: val };
+    });
+  } else if (dashboardDateRange === 'last_7_days') {
+    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const weeklyData: { [dayKey: string]: { name: string; revenue: number } } = {};
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      weeklyData[d.toDateString()] = { name: dayNames[d.getDay()], revenue: 0 };
+    }
+    filteredReceipts.forEach(r => {
+      if (r.status === ReceiptStatus.PAID || r.status === ReceiptStatus.CLOSED) {
+        const key = new Date(r.createdAt).toDateString();
+        if (weeklyData[key]) {
+          weeklyData[key].revenue += r.grandTotal;
+        }
+      }
+    });
+    salesChartData = Object.values(weeklyData);
+  } else {
+    const monthlyData: { [dayKey: string]: { name: string; revenue: number } } = {};
+    const limitDays = dashboardDateRange === 'last_30_days' ? 30 : 31;
+    for (let i = limitDays - 1; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      const displayName = `${d.getDate()} ${d.toLocaleString('en-US', { month: 'short' })}`;
+      monthlyData[d.toDateString()] = { name: displayName, revenue: 0 };
+    }
+    filteredReceipts.forEach(r => {
+      if (r.status === ReceiptStatus.PAID || r.status === ReceiptStatus.CLOSED) {
+        const key = new Date(r.createdAt).toDateString();
+        if (monthlyData[key]) {
+          monthlyData[key].revenue += r.grandTotal;
+        }
+      }
+    });
+    salesChartData = Object.values(monthlyData);
+  }
+
+  // 4.2 Order Trends Chart Data
+  let orderTrendChartData: { name: string; orders: number }[] = [];
+  if (dashboardDateRange === 'today' || dashboardDateRange === 'yesterday') {
+    const hourlyData: { [hour: string]: number } = {};
+    for (let i = 9; i <= 22; i++) {
+      hourlyData[i.toString()] = 0;
+    }
+    filteredOrders.forEach(o => {
+      const oDate = new Date(o.createdAt);
+      const hour = oDate.getHours().toString();
+      if (hourlyData[hour] !== undefined) {
+        hourlyData[hour]++;
+      }
+    });
+    orderTrendChartData = Object.entries(hourlyData).map(([hour, val]) => {
+      const h = parseInt(hour);
+      const displayName = h > 12 ? `${h - 12} PM` : h === 12 ? '12 PM' : `${h} AM`;
+      return { name: displayName, orders: val };
+    });
+  } else if (dashboardDateRange === 'last_7_days') {
+    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const weeklyData: { [dayKey: string]: { name: string; orders: number } } = {};
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      weeklyData[d.toDateString()] = { name: dayNames[d.getDay()], orders: 0 };
+    }
+    filteredOrders.forEach(o => {
+      const key = new Date(o.createdAt).toDateString();
+      if (weeklyData[key]) {
+        weeklyData[key].orders++;
+      }
+    });
+    orderTrendChartData = Object.values(weeklyData);
+  } else {
+    const monthlyData: { [dayKey: string]: { name: string; orders: number } } = {};
+    const limitDays = dashboardDateRange === 'last_30_days' ? 30 : 31;
+    for (let i = limitDays - 1; i >= 0; i--) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      const displayName = `${d.getDate()} ${d.toLocaleString('en-US', { month: 'short' })}`;
+      monthlyData[d.toDateString()] = { name: displayName, orders: 0 };
+    }
+    filteredOrders.forEach(o => {
+      const key = new Date(o.createdAt).toDateString();
+      if (monthlyData[key]) {
+        monthlyData[key].orders++;
+      }
+    });
+    orderTrendChartData = Object.values(monthlyData);
+  }
+
+  // 4.3 Top Popular items
+  const itemSalesMap: { [name: string]: { name: string; sales: number; revenue: number } } = {};
+  filteredOrders.forEach(o => {
+    if (o.status !== OrderStatus.CANCELLED) {
+      o.items.forEach(it => {
+        if (!itemSalesMap[it.name]) {
+          itemSalesMap[it.name] = { name: it.name, sales: 0, revenue: 0 };
+        }
+        itemSalesMap[it.name].sales += it.quantity;
+        itemSalesMap[it.name].revenue += it.price * it.quantity;
+      });
+    }
+  });
+  const popularItemsChartData = Object.values(itemSalesMap)
+    .sort((a, b) => b.sales - a.sales)
+    .slice(0, 5);
+
+  // 4.4 Category Share Performance
+  const categorySalesMap: { [catId: string]: number } = {};
+  filteredOrders.forEach(o => {
+    if (o.status !== OrderStatus.CANCELLED) {
+      o.items.forEach(it => {
+        const menuItem = menuItems.find(m => m.name === it.name);
+        const catId = menuItem?.categoryId || 'Other';
+        categorySalesMap[catId] = (categorySalesMap[catId] || 0) + (it.price * it.quantity);
+      });
+    }
+  });
+  const categoryShareChartData = Object.entries(categorySalesMap).map(([catId, sales]) => {
+    const cat = menuCategories.find(c => c.id === catId);
+    return {
+      name: cat ? cat.name : 'Other',
+      value: sales
+    };
+  });
+
+  // 4.5 Payment Method Breakdown
+  const paymentMethodsSummary = {
+    upi: 0,
+    cash: 0,
+    card: 0,
+    other: 0
+  };
+  filteredReceipts.forEach(r => {
+    if (r.status === ReceiptStatus.PAID || r.status === ReceiptStatus.CLOSED) {
+      const method = r.paymentMethod || 'other';
+      if (method === 'upi') paymentMethodsSummary.upi += r.grandTotal;
+      else if (method === 'cash') paymentMethodsSummary.cash += r.grandTotal;
+      else if (method === 'card') paymentMethodsSummary.card += r.grandTotal;
+      else paymentMethodsSummary.other += r.grandTotal;
+    }
+  });
+
+  // 4.6 Recent Orders
+  const recentOrdersList = [...filteredOrders]
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, 10);
+
+  // 4.7 Live Operations Details
+  const liveActiveOrdersCount = branchFilteredOrders.filter(o => 
+    o.status !== OrderStatus.COMPLETED && o.status !== OrderStatus.CANCELLED
+  ).length;
+  const liveKitchenPreparingCount = branchFilteredOrders.filter(o => 
+    o.status === OrderStatus.PREPARING
+  ).length;
+
+  const occupiedTables = branchFilteredTables.filter(t => t.status === TableStatus.OCCUPIED).length;
+  const availableTables = branchFilteredTables.filter(t => t.status === TableStatus.AVAILABLE).length;
+  const billRequestedTables = branchFilteredTables.filter(t => t.status === TableStatus.BILL_REQUESTED).length;
+  const cleaningTables = branchFilteredTables.filter(t => t.status === TableStatus.CLEANING).length;
   
   // Custom print Table QR code layout
   const [selectedPrintTable, setSelectedPrintTable] = useState<any>(null);
@@ -1088,27 +1420,93 @@ export default function AdminDashboard() {
         {/* ======================================= */}
         {activeTab === 'analytics' && (
           <div className="space-y-6">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+            {/* Filters Header Row */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
               <div>
                 <span className="text-[10px] text-amber-400 font-mono font-bold block uppercase tracking-wider">RESTAURANT PERFORMANCE SUMMARY</span>
                 <h3 className="text-sm font-black text-white">Live Brand Analytics</h3>
               </div>
-              <span className="bg-amber-500/10 text-amber-400 border border-amber-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">
-                {activeRest.plan} Plan
-              </span>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {/* Branch Selector */}
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-400 font-medium">Branch:</span>
+                  <select
+                    value={dashboardBranchFilter}
+                    onChange={(e) => setDashboardBranchFilter(e.target.value)}
+                    className="bg-slate-900 border border-slate-800 text-xs text-slate-100 rounded-xl px-3 py-1.5 outline-none focus:border-amber-500 cursor-pointer"
+                  >
+                    <option value="all">All Branches</option>
+                    {restBranches.map(b => (
+                      <option key={b.id} value={b.id}>{b.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Date Range Selector */}
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-400 font-medium">Date Range:</span>
+                  <select
+                    value={dashboardDateRange}
+                    onChange={(e) => setDashboardDateRange(e.target.value)}
+                    className="bg-slate-900 border border-slate-800 text-xs text-slate-100 rounded-xl px-3 py-1.5 outline-none focus:border-amber-500 cursor-pointer"
+                  >
+                    <option value="today">Today</option>
+                    <option value="yesterday">Yesterday</option>
+                    <option value="last_7_days">Last 7 Days</option>
+                    <option value="last_30_days">Last 30 Days</option>
+                    <option value="this_month">This Month</option>
+                    <option value="last_month">Last Month</option>
+                    <option value="custom">Custom Range</option>
+                  </select>
+                </div>
+
+                {dashboardDateRange === 'custom' && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="date"
+                      value={customStartDate}
+                      onChange={(e) => setCustomStartDate(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 text-xs text-slate-100 rounded-xl px-2 py-1 outline-none focus:border-amber-500"
+                    />
+                    <span className="text-slate-500 text-xs">-</span>
+                    <input
+                      type="date"
+                      value={customEndDate}
+                      onChange={(e) => setCustomEndDate(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 text-xs text-slate-100 rounded-xl px-2 py-1 outline-none focus:border-amber-500"
+                    />
+                  </div>
+                )}
+
+                <span className="bg-amber-500/10 text-amber-400 border border-amber-500/20 text-[9px] px-2.5 py-1.5 rounded-full font-bold uppercase shrink-0">
+                  {activeRest.plan} Plan
+                </span>
+              </div>
             </div>
 
-            {/* Micro Stats Row */}
+            {/* KPI Performance Cards Grid */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               {[
-                { label: 'Platform Volume', val: `$${totalRevenue.toFixed(2)}`, desc: `${restOrders.length} transactions` },
-                { label: 'Average Ticket', val: `$${avgOrderVal.toFixed(2)}`, desc: 'Average order bill' },
-                { label: 'Food Items', val: restMenu.length, desc: `${restCategories.length} categories active` },
-                { label: 'Table Density', val: `${tables.filter((t) => t.restaurantId === selectedRestaurantId).length} tables`, desc: 'Active branches included' },
+                { label: 'Today\'s Sales', val: formatINR(totalRevenue), desc: 'Settled payments' },
+                { label: 'Orders count', val: `${ordersCount} Orders`, desc: 'Active & closed orders' },
+                { label: 'Active Tables', val: `${activeTablesCount} / ${totalTablesCount}`, desc: 'Tables occupied now' },
+                { label: 'Average Order Value', val: formatINR(avgOrderVal), desc: 'Per completed order' },
+                { label: 'Pending Bills', val: `${pendingBillsCount} Requests`, desc: 'Unresolved bill requests', highlight: pendingBillsCount > 0 },
+                { label: 'Total Customers', val: totalCustomers, desc: `New: ${newCustomers} | Ret: ${returningCustomers}` },
+                { label: 'Completed Orders', val: completedOrders, desc: 'Served & closed orders' },
+                { label: 'Cancelled Orders', val: cancelledOrders, desc: 'Voided order sheets' },
               ].map((metric, idx) => (
-                <div key={idx} className="bg-[#11131e]/60 border border-slate-800/60 p-4 rounded-2xl shadow-md">
+                <div
+                  key={idx}
+                  className={`border p-4 rounded-2xl shadow-md transition-all ${
+                    metric.highlight
+                      ? 'bg-amber-500/10 border-amber-500/30'
+                      : 'bg-[#11131e]/60 border-slate-800/60 hover:border-slate-700/60'
+                  }`}
+                >
                   <span className="text-[10px] text-slate-400 font-mono uppercase font-semibold">{metric.label}</span>
-                  <p className="text-xl font-extrabold mt-1 text-white">{metric.val}</p>
+                  <p className="text-xl font-black mt-1 text-white">{metric.val}</p>
                   <p className="text-[9px] text-slate-500 mt-1">{metric.desc}</p>
                 </div>
               ))}
@@ -1117,23 +1515,165 @@ export default function AdminDashboard() {
             {/* Recharts Render Layout */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
-                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Weekly Revenue Trend</span>
-                <RevenueChart data={[]} color={activeRest.accentColor} />
+                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Sales Overview Trend</span>
+                <RevenueChart data={salesChartData} color={activeRest.accentColor} />
+              </div>
+
+              <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
+                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Order Trends</span>
+                <PeakHoursChart data={orderTrendChartData} />
               </div>
 
               <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
                 <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Popular Menu Items</span>
-                <PopularItemsChart data={[]} color={activeRest.accentColor} />
+                <PopularItemsChart data={popularItemsChartData} color={activeRest.accentColor} />
               </div>
 
               <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
                 <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Menu Category Breakdown</span>
-                <CategoryShareChart />
+                <CategoryShareChart data={categoryShareChartData} />
+              </div>
+            </div>
+
+            {/* Operational Metrics Row */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
+                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Payment Methods Summary</span>
+                <div className="space-y-3 font-mono text-xs">
+                  <div className="flex justify-between pb-1.5 border-b border-slate-800/60">
+                    <span className="text-slate-400">UPI Payments</span>
+                    <span className="text-white font-bold">{formatINR(paymentMethodsSummary.upi)}</span>
+                  </div>
+                  <div className="flex justify-between pb-1.5 border-b border-slate-800/60">
+                    <span className="text-slate-400">Cash Collected</span>
+                    <span className="text-white font-bold">{formatINR(paymentMethodsSummary.cash)}</span>
+                  </div>
+                  <div className="flex justify-between pb-1.5 border-b border-slate-800/60">
+                    <span className="text-slate-400">Card Swipes</span>
+                    <span className="text-white font-bold">{formatINR(paymentMethodsSummary.card)}</span>
+                  </div>
+                  <div className="flex justify-between pb-1.5">
+                    <span className="text-slate-400">Other / Pending</span>
+                    <span className="text-slate-500 font-bold">{formatINR(paymentMethodsSummary.other)}</span>
+                  </div>
+                </div>
               </div>
 
               <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
-                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Hourly Footfall Distribution</span>
-                <PeakHoursChart />
+                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Live Restaurant Operations</span>
+                <div className="grid grid-cols-2 gap-4 text-xs font-mono">
+                  <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/40 text-center">
+                    <span className="text-[10px] text-slate-500 uppercase tracking-wider block mb-1">Active Orders</span>
+                    <span className="text-lg font-black text-amber-400">{liveActiveOrdersCount}</span>
+                  </div>
+                  <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/40 text-center">
+                    <span className="text-[10px] text-slate-500 uppercase tracking-wider block mb-1">Kitchen Preparing</span>
+                    <span className="text-lg font-black text-rose-400">{liveKitchenPreparingCount}</span>
+                  </div>
+                  <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-800/40 text-center col-span-2">
+                    <div className="flex justify-around items-center">
+                      <div>
+                        <span className="text-[9px] text-emerald-400 block font-bold">Available</span>
+                        <span className="text-sm font-bold text-white text-center block">{availableTables}</span>
+                      </div>
+                      <div>
+                        <span className="text-[9px] text-amber-400 block font-bold">Occupied</span>
+                        <span className="text-sm font-bold text-white text-center block">{occupiedTables}</span>
+                      </div>
+                      <div>
+                        <span className="text-[9px] text-rose-400 block font-bold">Bill Req</span>
+                        <span className="text-sm font-bold text-white text-center block">{billRequestedTables}</span>
+                      </div>
+                      <div>
+                        <span className="text-[9px] text-blue-400 block font-bold">Cleaning</span>
+                        <span className="text-sm font-bold text-white text-center block">{cleaningTables}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
+                <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Low Stock Alert</span>
+                <div className="text-center py-8 bg-slate-900/10 border border-dashed border-slate-850 rounded-xl h-28 flex items-center justify-center">
+                  <span className="text-slate-500 text-xs font-medium font-mono">Inventory data unavailable</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Top Selling Items detail listing */}
+            <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
+              <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Top Selling Items</span>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {popularItemsChartData.length === 0 ? (
+                  <div className="text-center py-6 text-slate-500 text-xs col-span-2">No product sales recorded yet.</div>
+                ) : (
+                  popularItemsChartData.map((item, index) => (
+                    <div key={item.name} className="flex justify-between items-center bg-slate-900/40 border border-slate-850 p-3 rounded-xl text-xs">
+                      <div className="flex items-center gap-2.5">
+                        <span className="w-5 h-5 rounded-full bg-slate-800 text-slate-400 flex items-center justify-center font-bold text-[10px]">
+                          {index + 1}
+                        </span>
+                        <span className="text-white font-bold">{item.name}</span>
+                      </div>
+                      <div className="text-right font-mono text-slate-400">
+                        <span className="text-emerald-400 font-bold mr-3">{item.sales} sold</span>
+                        <span>{formatINR(item.revenue)}</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Recent Orders List Table */}
+            <div className="bg-[#11131e]/50 border border-slate-800/60 p-5 rounded-2xl shadow-md">
+              <span className="text-xs font-extrabold text-slate-300 block mb-3 uppercase tracking-wide">Recent Orders</span>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400 uppercase font-mono text-[9px]">
+                      <th className="py-2.5 px-3">Order ID</th>
+                      <th className="py-2.5 px-3">Table</th>
+                      <th className="py-2.5 px-3">Customer</th>
+                      <th className="py-2.5 px-3">Items</th>
+                      <th className="py-2.5 px-3 text-right">Amount</th>
+                      <th className="py-2.5 px-3 text-center">Status</th>
+                      <th className="py-2.5 px-3 text-right">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-850">
+                    {recentOrdersList.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="text-center py-8 text-slate-500 font-mono">No recent orders found.</td>
+                      </tr>
+                    ) : (
+                      recentOrdersList.map(o => (
+                        <tr key={o.id} className="hover:bg-slate-900/30 transition text-slate-300">
+                          <td className="py-2.5 px-3 font-mono text-amber-400">#ORD-{o.id.substr(-4)}</td>
+                          <td className="py-2.5 px-3 font-semibold text-white">Table {o.tableNumber}</td>
+                          <td className="py-2.5 px-3">{o.addedBy || 'Guest'}</td>
+                          <td className="py-2.5 px-3">{o.items.reduce((sum, item) => sum + item.quantity, 0)} Items</td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-white">{formatINR(o.totalAmount)}</td>
+                          <td className="py-2.5 px-3 text-center">
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                              o.status === OrderStatus.COMPLETED
+                                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                                : o.status === OrderStatus.CANCELLED
+                                ? 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                                : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+                            }`}>
+                              {o.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-slate-500 font-mono">
+                            {new Date(o.createdAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true })}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>
@@ -1939,7 +2479,7 @@ export default function AdminDashboard() {
                           />
                         </div>
                         <div>
-                          <label className="text-[9px] text-slate-400 font-mono font-medium block mb-1">FLAT DISCOUNT ($)</label>
+                          <label className="text-[9px] text-slate-400 font-mono font-medium block mb-1">FLAT DISCOUNT (₹)</label>
                           <input
                             type="number"
                             value={newCpnFlat}
@@ -1947,7 +2487,7 @@ export default function AdminDashboard() {
                               setNewCpnFlat(e.target.value);
                               setNewCpnPercent('');
                             }}
-                            placeholder="e.g., 5.00"
+                            placeholder="e.g., 50"
                             className="w-full bg-slate-950 border border-slate-850 rounded-xl p-2.5 text-xs text-white outline-none"
                           />
                         </div>
@@ -1958,7 +2498,7 @@ export default function AdminDashboard() {
                           type="number"
                           value={newCpnMin}
                           onChange={(e) => setNewCpnMin(e.target.value)}
-                          placeholder="e.g., 15"
+                          placeholder="e.g., 150"
                           className="w-full bg-slate-950 border border-slate-850 rounded-xl p-2.5 text-xs text-white outline-none"
                         />
                       </div>
@@ -1993,11 +2533,11 @@ export default function AdminDashboard() {
                             <p className="text-[10px] text-slate-400 mt-1 leading-normal">
                               Discount:{' '}
                               <strong>
-                                {c.discountPercent ? `${c.discountPercent}% OFF` : `$${c.discountFlat?.toFixed(2)} OFF`}
+                                {c.discountPercent ? `${c.discountPercent}% OFF` : `₹${c.discountFlat} OFF`}
                               </strong>
                             </p>
                             <p className="text-[9px] text-slate-500 font-mono leading-normal mt-0.5">
-                              Min Order Req: ${c.minOrderAmount}
+                              Min Order Req: ₹{c.minOrderAmount}
                             </p>
                           </div>
                         </div>
@@ -2430,6 +2970,115 @@ export default function AdminDashboard() {
               </div>
             </div>
 
+            <div className="mt-6">
+              <AdminPaymentSettingsScreen restaurantId={selectedRestaurantId} userRole={currentUser.role} />
+            </div>
+
+            {/* Admin QR Ordering Settings Section */}
+            <div className="bg-[#11131e]/60 border border-slate-800/60 p-5 rounded-2xl shadow-md mt-6 space-y-4">
+              <div>
+                <span className="text-[10px] text-amber-400 font-mono font-bold block uppercase tracking-wider">QR MULTI-DEVICE SETTINGS</span>
+                <h3 className="text-sm font-black text-white">QR Ordering Settings</h3>
+                <p className="text-xs text-slate-400 mt-1">Configure limits and timeout policies for customer QR session check-ins at this branch.</p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-6 pt-4 border-t border-slate-850">
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-slate-300 block">QR Multi-Device Ordering</label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setQrMultiDeviceEnabled(true)}
+                      className={`px-4 py-2 text-xs font-bold rounded-xl cursor-pointer transition ${
+                        qrMultiDeviceEnabled
+                          ? 'bg-amber-500 text-slate-950 shadow'
+                          : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+                      }`}
+                    >
+                      ON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQrMultiDeviceEnabled(false)}
+                      className={`px-4 py-2 text-xs font-bold rounded-xl cursor-pointer transition ${
+                        !qrMultiDeviceEnabled
+                          ? 'bg-amber-500 text-slate-950 shadow'
+                          : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
+                      }`}
+                    >
+                      OFF
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-slate-300 block">Maximum QR Devices per Table</label>
+                  <select
+                    value={qrMaxDevicesPerTable === null ? 'unlimited' : String(qrMaxDevicesPerTable)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setQrMaxDevicesPerTable(val === 'unlimited' ? null : Number(val));
+                    }}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-slate-700"
+                  >
+                    <option value="1">1 Device</option>
+                    <option value="2">2 Devices</option>
+                    <option value="3">3 Devices</option>
+                    <option value="5">5 Devices</option>
+                    <option value="10">10 Devices</option>
+                    <option value="unlimited">Unlimited</option>
+                  </select>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-slate-300 block">Customer Session Timeout</label>
+                  <select
+                    value={String(qrCustomerSessionTimeoutMinutes)}
+                    onChange={(e) => setQrCustomerSessionTimeoutMinutes(Number(e.target.value))}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-slate-700"
+                  >
+                    <option value="15">15 minutes</option>
+                    <option value="30">30 minutes</option>
+                    <option value="60">60 minutes</option>
+                    <option value="120">120 minutes</option>
+                  </select>
+                </div>
+
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-slate-300 block">Menu Loading</label>
+                  <select
+                    value={qrMenuLoadingStrategy}
+                    onChange={(e) => setQrMenuLoadingStrategy(e.target.value as 'fresh' | 'cache_refresh')}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-slate-700"
+                  >
+                    <option value="fresh">Always Fresh</option>
+                    <option value="cache_refresh">Cache + Refresh</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex justify-end pt-4">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const activeBranchId = restBranches[0]?.id || selectedBranchId;
+                    if (activeBranchId) {
+                      await adminUpdateBranchQrSettings(activeBranchId, {
+                        qrMultiDeviceEnabled,
+                        qrMaxDevicesPerTable,
+                        qrCustomerSessionTimeoutMinutes,
+                        qrMenuLoadingStrategy,
+                      });
+                      setSaveQrSuccess(true);
+                      setTimeout(() => setSaveQrSuccess(false), 3000);
+                    }
+                  }}
+                  className="bg-amber-500 hover:bg-amber-600 text-slate-950 px-6 py-2 rounded-xl text-xs font-black tracking-wider cursor-pointer shadow transition"
+                >
+                  {saveQrSuccess ? 'SETTINGS SAVED! ✅' : 'SAVE QR SETTINGS'}
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

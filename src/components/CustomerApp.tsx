@@ -45,6 +45,9 @@ export default function CustomerApp() {
     orders,
     waiterRequests,
     activeSession,
+    customerMenuStatus,
+    customerMenuError,
+    initializeCustomerQR,
     cart,
     activeCoupon,
     customerScanQR,
@@ -153,6 +156,54 @@ export default function CustomerApp() {
         <h3 className="text-xl font-bold font-sans text-white">Bistro Under Maintenance</h3>
         <p className="text-xs text-slate-400 max-w-xs mt-2 leading-relaxed">
           <strong>{activeRest.name}</strong> is temporarily offline or undergoing maintenance. Please contact the restaurant administrator.
+        </p>
+      </div>
+    );
+  }
+
+  if (customerMenuStatus === 'loading') {
+    return (
+      <div className="flex-1 bg-[#090a0f] text-slate-100 flex flex-col items-center justify-center p-6 text-center h-full">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-10 h-10 border-4 border-amber-500 border-t-transparent rounded-full animate-spin"></div>
+          <span className="text-sm font-semibold text-slate-300">Initializing QR Ordering Session...</span>
+          <span className="text-[10px] text-slate-500 font-mono">Synchronizing menu catalog & tables</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (customerMenuError) {
+    return (
+      <div className="flex-1 bg-[#090a0f] text-slate-100 flex flex-col items-center justify-center p-6 text-center h-full">
+        <div className="bg-rose-500/10 p-5 rounded-full border border-rose-500/20 text-rose-500 mb-4">
+          <HelpCircle className="w-12 h-12 text-rose-500 mx-auto" />
+        </div>
+        <h3 className="text-xl font-bold font-sans text-white">Initialization Failed</h3>
+        <p className="text-xs text-slate-400 max-w-xs mt-2 leading-relaxed">
+          {customerMenuError}
+        </p>
+        <button
+          onClick={() => {
+            initializeCustomerQR(selectedRestaurantId, selectedBranchId, selectedTableId);
+          }}
+          className="mt-6 px-6 py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-xl text-xs font-black tracking-wider shadow cursor-pointer transition-all"
+        >
+          RETRY LOADING MENU
+        </button>
+      </div>
+    );
+  }
+
+  if (customerMenuStatus === 'empty') {
+    return (
+      <div className="flex-1 bg-[#090a0f] text-slate-100 flex flex-col items-center justify-center p-6 text-center h-full">
+        <div className="bg-amber-500/10 p-5 rounded-full border border-amber-500/20 text-amber-500 mb-4">
+          <HelpCircle className="w-12 h-12 text-amber-500 mx-auto" />
+        </div>
+        <h3 className="text-xl font-bold font-sans text-white">Menu Empty</h3>
+        <p className="text-xs text-slate-400 max-w-xs mt-2 leading-relaxed">
+          No menu items are currently configured or available at this branch. Please check back later.
         </p>
       </div>
     );
@@ -430,11 +481,14 @@ export default function CustomerApp() {
 
             {/* Steps Stepper */}
             <div className="grid grid-cols-5 gap-0.5 mt-3 relative">
-              <div className="absolute top-2 left-6 right-6 h-0.5 bg-slate-800 -z-0" />
-              <div
-                className="absolute top-2 left-6 h-0.5 bg-emerald-500 -z-0 transition-all duration-500"
-                style={{ width: `${getStatusStepIndex(latestOrder.status) * 25}%` }}
-              />
+              <div className="absolute top-2 left-6 right-6 h-0.5 -z-0">
+                <div className="w-full h-full bg-slate-800 relative rounded-full">
+                  <div
+                    className="absolute top-0 left-0 h-full bg-emerald-500 rounded-full transition-all duration-500"
+                    style={{ width: `${getStatusStepIndex(latestOrder.status) * 25}%` }}
+                  />
+                </div>
+              </div>
 
               {[
                 { label: 'Sent', key: OrderStatus.PENDING },
@@ -1000,8 +1054,15 @@ export default function CustomerApp() {
                 ].map((req) => (
                   <button
                     key={req.label}
-                    onClick={() => {
-                      customerRequestService(req.type);
+                    onClick={async () => {
+                      const res = await customerRequestService(req.type);
+                      if (res && res.success) {
+                        if (res.alreadyExists) {
+                          alert(res.message || "Request already sent.");
+                        } else {
+                          alert(`${req.label} sent successfully!`);
+                        }
+                      }
                       setShowServiceRequests(false);
                     }}
                     className={`bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-col items-start gap-1 cursor-pointer transition-all active:scale-95 text-left ${req.color}`}
@@ -1121,7 +1182,7 @@ export default function CustomerApp() {
                         <div className="flex justify-between border-t border-slate-800 pt-2 text-sm font-bold mt-1 text-white">
                           <span className="font-sans">Grand Session Bill</span>
                           <span className="font-mono text-amber-400">
-                            {formatIndianCurrency(activeSession.totalBill, activeRest.currency)}
+                            {formatIndianCurrency(sessionOrders.reduce((sum, o) => sum + (o.status !== OrderStatus.CANCELLED ? o.totalAmount : 0), 0), activeRest.currency)}
                           </span>
                         </div>
                       </div>

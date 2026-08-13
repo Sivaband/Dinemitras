@@ -38,7 +38,7 @@ function AppContent() {
     tables,
     branches,
     activeSession,
-    customerScanQR,
+    initializeCustomerQR,
     staffSubRole,
     setStaffSubRole
   } = useAppState();
@@ -89,13 +89,11 @@ function AppContent() {
         }
 
         if (restId && tblId) {
-          if (!activeSession || activeSession.tableId !== tblId || activeSession.restaurantId !== restId) {
-            customerScanQR(restId, branchId, tblId);
-          }
+          initializeCustomerQR(restId, branchId, tblId);
         }
       }
     }
-  }, [path, tables, branches, activeSession, customerScanQR]);
+  }, [path, tables, branches, initializeCustomerQR]);
 
   // Redirect unauthenticated users from dashboard routes to login
   useEffect(() => {
@@ -192,7 +190,7 @@ function AppContent() {
       )} */}
 
       {/* Conditional Layout Routing */}
-      {currentUser && !isMenuRoute ? (
+      {currentUser && !isMenuRoute && path !== '/reset-password' ? (
         // LOGGED-IN EXPERIENCE (Full screen, no simulators)
         <div className="flex-1 flex flex-col h-screen overflow-hidden">
           <div className="flex-1 overflow-hidden relative flex flex-col">

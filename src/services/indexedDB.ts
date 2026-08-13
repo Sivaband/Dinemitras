@@ -4,7 +4,7 @@
  */
 
 const DB_NAME = 'DinemitrasOfflineDB';
-const DB_VERSION = 1;
+const DB_VERSION = 4;
 
 export interface OfflineAction {
   id: string;
@@ -29,9 +29,9 @@ export function initDB(): Promise<IDBDatabase> {
 
     request.onupgradeneeded = (event) => {
       const db = request.result;
-      
+
       // Create master data caches
-      const cacheStores = ['menu_categories', 'menu_items', 'restaurants', 'tables', 'coupons'];
+      const cacheStores = ['menu_categories', 'menu_items', 'restaurants', 'tables', 'coupons', 'branches'];
       cacheStores.forEach((store) => {
         if (!db.objectStoreNames.contains(store)) {
           db.createObjectStore(store);
@@ -46,6 +46,51 @@ export function initDB(): Promise<IDBDatabase> {
       // Create state backups store
       if (!db.objectStoreNames.contains('backups')) {
         db.createObjectStore('backups');
+      }
+
+      // Create printer_settings store
+      if (!db.objectStoreNames.contains('printer_settings')) {
+        const store = db.createObjectStore('printer_settings', { keyPath: 'id' });
+        store.createIndex('cashierId', 'cashierId', { unique: false });
+        store.createIndex('terminalId', 'terminalId', { unique: false });
+        store.createIndex('cashierId_terminalId', ['cashierId', 'terminalId'], { unique: false });
+        store.createIndex('connectionType', 'connectionType', { unique: false });
+        store.createIndex('role', 'role', { unique: false });
+        store.createIndex('enabled', 'enabled', { unique: false });
+      }
+
+      // Create print_jobs store
+      if (!db.objectStoreNames.contains('print_jobs')) {
+        const store = db.createObjectStore('print_jobs', { keyPath: 'id' });
+        store.createIndex('printerId', 'printerId', { unique: false });
+        store.createIndex('cashierId', 'cashierId', { unique: false });
+        store.createIndex('status', 'status', { unique: false });
+        store.createIndex('createdAt', 'createdAt', { unique: false });
+        store.createIndex('documentReference', 'documentReference', { unique: false });
+        store.createIndex('idempotencyKey', 'idempotencyKey', { unique: false });
+      }
+
+      // Create printer_logs store
+      if (!db.objectStoreNames.contains('printer_logs')) {
+        const store = db.createObjectStore('printer_logs', { keyPath: 'id' });
+        store.createIndex('printerId', 'printerId', { unique: false });
+        store.createIndex('jobId', 'jobId', { unique: false });
+        store.createIndex('timestamp', 'timestamp', { unique: false });
+        store.createIndex('event', 'event', { unique: false });
+        store.createIndex('status', 'status', { unique: false });
+      }
+
+      // Create restaurant_upi_accounts store
+      if (!db.objectStoreNames.contains('restaurant_upi_accounts')) {
+        const store = db.createObjectStore('restaurant_upi_accounts', { keyPath: 'id' });
+        store.createIndex('restaurantId', 'restaurantId', { unique: false });
+        store.createIndex('upiId', 'upiId', { unique: false });
+        store.createIndex('enabled', 'enabled', { unique: false });
+      }
+
+      // Create restaurant_payment_settings store
+      if (!db.objectStoreNames.contains('restaurant_payment_settings')) {
+        db.createObjectStore('restaurant_payment_settings', { keyPath: 'restaurantId' });
       }
     };
   });

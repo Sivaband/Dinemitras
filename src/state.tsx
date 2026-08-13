@@ -44,7 +44,10 @@ import {
   Receipt,
   BillPrintLog,
   ReceiptStatus,
-  getAuthorizedModulesForRole
+  getAuthorizedModulesForRole,
+  RestaurantAccess,
+  CustomerSession,
+  DbWaiterRequest
 } from './types';
 import {
   INITIAL_RESTAURANTS,
@@ -125,10 +128,16 @@ interface AppStateContextType {
   feedbacks: Feedback[];
   activeSession: TableSession | null;
   tableSessions: TableSession[];
+  activeCustomerSession: CustomerSession | null;
+  customerSessions: CustomerSession[];
+  customerMenuStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error';
+  customerMenuError: string | null;
+  customerMenuLastLoadedAt: string | null;
+  initializeCustomerQR: (restaurantId: string, branchId: string, tableId: string) => Promise<void>;
   cart: CartItem[];
   activeCoupon: Coupon | null;
   notifications: string[];
-  
+
   // Billing Module States
   receipts: Receipt[];
   billPrintLogs: BillPrintLog[];
@@ -136,7 +145,7 @@ interface AppStateContextType {
   addBillPrintLog: (billNumber: string, action: 'print' | 'reprint') => void;
   generateReceipt: (sessionId: string, discountAmount?: number, couponCode?: string, serviceChargePercent?: number) => Receipt;
   updateReceiptStatus: (receiptId: string, status: ReceiptStatus, paymentMethod?: 'cash' | 'upi' | 'card') => void;
-  
+
   // Navigation / View state
   currentRole: 'customer' | 'staff' | 'admin' | 'superadmin' | 'split';
   selectedRestaurantId: string;
@@ -144,7 +153,7 @@ interface AppStateContextType {
   selectedTableId: string;
   staffSubRole: 'kitchen' | 'waiter' | 'cashier' | 'dashboard';
   isQrModalOpen: boolean;
-  
+
   // Setters/Triggers
   setCurrentRole: (role: 'customer' | 'staff' | 'admin' | 'superadmin' | 'split') => void;
   setStaffSubRole: (subRole: 'kitchen' | 'waiter' | 'cashier' | 'dashboard') => void;
@@ -155,7 +164,7 @@ interface AppStateContextType {
   setTables: React.Dispatch<React.SetStateAction<RestaurantTable[]>>;
   setTableSessions: React.Dispatch<React.SetStateAction<TableSession[]>>;
   setOrders: React.Dispatch<React.SetStateAction<Order[]>>;
-  
+
   // Simulation methods
   customerScanQR: (restaurantId: string, branchId: string, tableId: string) => void;
   customerEnterDetails: (name: string, phone?: string) => void;
@@ -166,8 +175,14 @@ interface AppStateContextType {
   applyCouponCode: (code: string) => { success: boolean; message: string };
   removeCoupon: () => void;
   customerPlaceOrder: () => void;
-  customerRequestService: (type: ServiceRequestType) => void;
-  
+  customerRequestService: (type: ServiceRequestType) => Promise<{
+    success: boolean;
+    requestId?: string;
+    alreadyExists?: boolean;
+    code?: string;
+    message?: string;
+  }>;
+
   // Staff methods
   staffAcceptOrder: (orderId: string) => void;
   staffStartPreparing: (orderId: string) => void;
@@ -178,7 +193,7 @@ interface AppStateContextType {
   waiterResolveRequest: (requestId: string) => void;
   cashierSettleTable: (sessionId: string, method: PaymentMethod) => { payment: Payment; invoiceUrl: string };
   staffMarkTableCleaned: (tableId: string) => void;
-  
+
   // Admin methods
   adminAddCategory: (category: Omit<MenuCategory, 'id'>) => void;
   adminUpdateCategory: (categoryId: string, updates: Partial<MenuCategory>) => void;
@@ -196,16 +211,22 @@ interface AppStateContextType {
   adminAddBranch: (branch: Omit<Branch, 'id' | 'restaurantId'>) => { success: boolean; error?: string };
   adminUpdateBranch: (branchId: string, updates: Partial<Branch>) => { success: boolean; error?: string };
   adminDeleteBranch: (branchId: string) => { success: boolean; error?: string };
-  
+  adminUpdateBranchQrSettings: (branchId: string, settings: {
+    qrMultiDeviceEnabled: boolean;
+    qrMaxDevicesPerTable: number | null;
+    qrCustomerSessionTimeoutMinutes: number;
+    qrMenuLoadingStrategy: 'fresh' | 'cache_refresh';
+  }) => Promise<void>;
+
   // Super admin methods
   superAdminToggleRestaurantStatus: (restaurantId: string, status: RestaurantStatus) => void;
   superAdminUpdateRestaurantPlan: (restaurantId: string, plan: SubscriptionPlan) => void;
   superAdminCreateRestaurant: (restaurant: Omit<Restaurant, 'id' | 'rating'>) => { success: boolean; error?: string };
   superAdminDeleteRestaurant: (restaurantId: string) => { success: boolean; error?: string };
-  
+
   // Feedback
   submitFeedback: (rating: number, comment: string) => void;
-  
+
   // System Reset
   resetAllState: () => void;
   addSystemNotification: (message: string) => void;
@@ -225,6 +246,13 @@ interface AppStateContextType {
     gstNumber?: string;
   }) => Promise<{ success: boolean; error?: string }>;
   logout: () => void;
+  sendPasswordResetEmail: (email: string) => Promise<{ success: boolean; error?: string }>;
+  updatePassword: (password: string) => Promise<{ success: boolean; error?: string }>;
+  restaurantAccess: RestaurantAccess | null;
+  clearRestaurantAccess: () => void;
+  approveRestaurant: (id: string, notes?: string) => Promise<{ success: boolean; error?: string }>;
+  rejectRestaurant: (id: string, reason: string) => Promise<{ success: boolean; error?: string }>;
+  suspendRestaurant: (id: string, reason: string) => Promise<{ success: boolean; error?: string }>;
   updateOnboardingStep: (step: number) => void;
   verifyOnboardingEmail: () => void;
   onboardingSetupRestaurant: (params: Partial<Restaurant>) => Promise<{ success: boolean; error?: string }>;
@@ -339,6 +367,41 @@ const INITIAL_USERS: UserProfile[] = [
 
 const AppStateContext = createContext<AppStateContextType | undefined>(undefined);
 
+const mapFrontendToDbRequestType = (type: ServiceRequestType): 'Call Waiter' | 'Water' | 'Tissue' | 'Bill' => {
+  switch (type) {
+    case ServiceRequestType.CALL_WAITER: return 'Call Waiter';
+    case ServiceRequestType.REQUEST_WATER: return 'Water';
+    case ServiceRequestType.REQUEST_TISSUE: return 'Tissue';
+    case ServiceRequestType.REQUEST_BILL: return 'Bill';
+  }
+};
+
+const mapDbToFrontendRequestType = (type: 'Call Waiter' | 'Water' | 'Tissue' | 'Bill'): ServiceRequestType => {
+  switch (type) {
+    case 'Call Waiter': return ServiceRequestType.CALL_WAITER;
+    case 'Water': return ServiceRequestType.REQUEST_WATER;
+    case 'Tissue': return ServiceRequestType.REQUEST_TISSUE;
+    case 'Bill': return ServiceRequestType.REQUEST_BILL;
+    default: return ServiceRequestType.CALL_WAITER;
+  }
+};
+
+const mapDbToWaiterRequest = (dbReq: DbWaiterRequest, dbSessionsList: any[], dbTablesList: any[]): WaiterRequest => {
+  const session = dbSessionsList.find(s => s.id === dbReq.session_id);
+  const tbl = session ? dbTablesList.find(t => t.id === session.table_id) : null;
+  return {
+    id: dbReq.id,
+    sessionId: dbReq.session_id,
+    restaurantId: session ? session.restaurant_id : '',
+    branchId: session ? session.branch_id : '',
+    tableId: session ? session.table_id : '',
+    tableNumber: tbl ? tbl.table_name : '00',
+    type: mapDbToFrontendRequestType(dbReq.type),
+    status: dbReq.status as 'pending' | 'resolved',
+    createdAt: dbReq.requested_at,
+  };
+};
+
 export function AppStateProvider({ children }: { children: React.ReactNode }) {
   // Load initial state or defaults
   const [restaurants, setRestaurants] = useState<Restaurant[]>(() => {
@@ -412,7 +475,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   });
   const [waiterRequests, setWaiterRequests] = useState<WaiterRequest[]>([]);
   const [feedbacks, setFeedbacks] = useState<Feedback[]>([]);
-  
+
   const [receipts, setReceipts] = useState<Receipt[]>(() => {
     const saved = localStorage.getItem('qr_receipts');
     return saved ? JSON.parse(saved) : [];
@@ -421,7 +484,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     const saved = localStorage.getItem('qr_print_logs');
     return saved ? JSON.parse(saved) : [];
   });
-  
+
   const getInitialTableSessions = (): TableSession[] => [
     {
       id: toUUID('sess_table_1_2'),
@@ -490,21 +553,28 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return saved ? JSON.parse(saved) : getInitialTableSessions();
   });
 
-  // Active Customer Session State
   const [activeSession, setActiveSession] = useState<TableSession | null>(() => {
     const saved = localStorage.getItem('qr_active_session');
     return saved ? JSON.parse(saved) : null;
   });
+  const [activeCustomerSession, setActiveCustomerSession] = useState<CustomerSession | null>(() => {
+    const saved = localStorage.getItem('qr_active_customer_session');
+    return saved ? JSON.parse(saved) : null;
+  });
+  const [customerSessions, setCustomerSessions] = useState<CustomerSession[]>([]);
+  const [customerMenuStatus, setCustomerMenuStatus] = useState<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle');
+  const [customerMenuError, setCustomerMenuError] = useState<string | null>(null);
+  const [customerMenuLastLoadedAt, setCustomerMenuLastLoadedAt] = useState<string | null>(null);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [activeCoupon, setActiveCoupon] = useState<Coupon | null>(null);
-  
+
   // Realtime System Notifications
   const [notifications, setNotifications] = useState<string[]>([]);
 
   // Navigation / View Context
   const [currentRole, setCurrentRole] = useState<'customer' | 'staff' | 'admin' | 'superadmin' | 'split'>('split');
   const [staffSubRole, setStaffSubRole] = useState<'dashboard' | 'kitchen' | 'waiter' | 'cashier'>('dashboard');
-  
+
   const [selectedRestaurantId, setSelectedRestaurantId] = useState<string>(toUUID('rest_1'));
   const [selectedBranchId, setSelectedBranchId] = useState<string>(toUUID('branch_1a'));
   const [selectedTableId, setSelectedTableId] = useState<string>(toUUID('table_1_2')); // Start with Table 02 occupied
@@ -512,6 +582,103 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   // Offline States
   const [isOffline, setIsOffline] = useState<boolean>(!navigator.onLine);
+  const [connectivity, setConnectivity] = useState<{
+    browserOnline: boolean;
+    backendReachable: boolean;
+    isOffline: boolean;
+    lastCheckedAt: string | null;
+  }>({
+    browserOnline: navigator.onLine,
+    backendReachable: true,
+    isOffline: !navigator.onLine,
+    lastCheckedAt: null
+  });
+
+  const isHealthCheckingRef = useRef(false);
+
+  // Connectivity check helpers
+  const checkBackendConnectivity = async (): Promise<boolean> => {
+    const timeoutPromise = new Promise<any>((_, reject) =>
+      setTimeout(() => reject(new Error('Network timeout')), 4000)
+    );
+
+    try {
+      const queryPromise = supabase.from('branches').select('id').limit(1);
+      const { error } = await Promise.race([queryPromise, timeoutPromise]);
+      
+      if (error) {
+        if (
+          error.message && (
+            error.message.includes('Failed to fetch') ||
+            error.message.includes('network') ||
+            error.message.includes('timeout') ||
+            error.message.includes('Load failed')
+          )
+        ) {
+          console.warn("[Connectivity] Supabase unreachable:", error.message);
+          return false;
+        }
+        return true;
+      }
+      return true;
+    } catch (e: any) {
+      console.warn("[Connectivity] Health check failed/timeout:", e.message);
+      return false;
+    }
+  };
+
+  const updateConnectivity = (browserOnline: boolean, backendReachable: boolean) => {
+    const isOfflineVal = !browserOnline || !backendReachable;
+    
+    setConnectivity({
+      browserOnline,
+      backendReachable,
+      isOffline: isOfflineVal,
+      lastCheckedAt: new Date().toISOString()
+    });
+
+    setIsOffline(isOfflineVal);
+
+    console.log('[Connectivity]', {
+      browserOnline,
+      backendReachable,
+      isOffline: isOfflineVal
+    });
+  };
+
+  const runConnectivityCheck = async () => {
+    if (isHealthCheckingRef.current) return;
+    isHealthCheckingRef.current = true;
+    
+    const online = navigator.onLine;
+    if (!online) {
+      updateConnectivity(false, false);
+      isHealthCheckingRef.current = false;
+      return;
+    }
+
+    const reachable = await checkBackendConnectivity();
+    updateConnectivity(true, reachable);
+    isHealthCheckingRef.current = false;
+  };
+
+  const recordApiSuccess = () => {
+    updateConnectivity(navigator.onLine, true);
+  };
+
+  const recordApiError = (error: any) => {
+    if (!error) return;
+    const msg = error.message || '';
+    if (
+      msg.includes('Failed to fetch') ||
+      msg.includes('network') ||
+      msg.includes('timeout') ||
+      msg.includes('Load failed')
+    ) {
+      updateConnectivity(navigator.onLine, false);
+    }
+  };
+
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastSyncTime, setLastSyncTime] = useState<string>(() => {
     return localStorage.getItem('qr_last_sync_time') || 'Never';
@@ -534,7 +701,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const actions = await getPendingActions();
       setPendingBillsCount(actions.filter(a => a.type === 'SETTLE_BILL').length);
       setPendingOrdersCount(actions.filter(a => a.type === 'ADD_ITEMS').length);
-      
+
       const storage = await getStorageSize();
       setStorageUsed(`${(storage / (1024 * 1024)).toFixed(2)} MB`);
     } catch (e) {
@@ -544,8 +711,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   // Listen to network changes
   useEffect(() => {
-    const handleOnline = () => {
-      setIsOffline(false);
+    const handleOnline = async () => {
+      await runConnectivityCheck();
       getPendingActions().then((actions) => {
         if (actions.length > 0) {
           setShowSyncPrompt(true);
@@ -553,7 +720,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       });
     };
     const handleOffline = () => {
-      setIsOffline(true);
+      updateConnectivity(false, false);
       addSystemNotification("🔴 Offline Mode Enabled – Bills will sync automatically when the internet connection is restored.");
     };
 
@@ -561,13 +728,24 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener('offline', handleOffline);
 
     // Initial count
-    updatePendingCounts();
+    runConnectivityCheck().then(() => {
+      updatePendingCounts();
+    });
+
+    // Periodic check (every 30 seconds)
+    const interval = setInterval(() => {
+      runConnectivityCheck();
+    }, 30000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      clearInterval(interval);
     };
   }, []);
+
+  const customerInitRef = React.useRef<string | null>(null);
+  const menuRequestIdRef = React.useRef<number>(0);
 
 
 
@@ -611,7 +789,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           waiterCanAddItems: r.waiter_can_add_items || false
         })));
       }
-      
+
       if (dbBranches) {
         setBranches(dbBranches.map((b: any) => ({
           id: b.id,
@@ -720,6 +898,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       return next;
     });
   };
+  const [restaurantAccess, setRestaurantAccess] = useState<RestaurantAccess | null>(null);
+  const clearRestaurantAccess = () => setRestaurantAccess(null);
+
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(() => {
     const saved = localStorage.getItem('qr_current_user');
     if (saved) {
@@ -745,6 +926,42 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     window.dispatchEvent(new CustomEvent('qr_current_user_updated', { detail: newUser }));
   };
 
+  // Verify restaurant status on load in background
+  useEffect(() => {
+    const verifyStatusOnLoad = async () => {
+      if (currentUser && currentUser.role !== UserRole.SUPER_ADMIN && currentUser.restaurantId) {
+        try {
+          const { data: restData } = await supabase
+            .from('restaurants')
+            .select('*')
+            .eq('id', currentUser.restaurantId)
+            .maybeSingle();
+
+          const restStatus = restData?.status || 'pending';
+          if (restStatus !== 'approved') {
+            const accessObj: RestaurantAccess = {
+              allowed: false,
+              status: restStatus as any,
+              reason: restStatus === 'pending'
+                ? 'Awaiting Super Admin approval'
+                : restStatus === 'rejected'
+                ? restData?.rejection_reason || 'Your restaurant registration has been rejected.'
+                : 'Your restaurant account has been suspended.',
+              updatedAt: restStatus === 'approved' ? restData?.approved_at : restStatus === 'rejected' ? restData?.rejected_at : restData?.suspended_at,
+              updatedBy: restStatus === 'approved' ? restData?.approved_by : restStatus === 'rejected' ? restData?.rejected_by : restData?.suspended_by,
+            };
+            setRestaurantAccess(accessObj);
+            await supabase.auth.signOut();
+            updateAndPersistCurrentUser(null);
+          }
+        } catch (e) {
+          console.warn("Failed to check restaurant status on load:", e);
+        }
+      }
+    };
+    verifyStatusOnLoad();
+  }, [currentUser]);
+
   // 5-minute Auto Backup
   useEffect(() => {
     const backupInterval = setInterval(async () => {
@@ -755,7 +972,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           await saveBackup('tableSessions', tableSessions);
           await saveBackup('orders', orders);
           await saveBackup('tables', tables);
-          
+
           const storage = await getStorageSize();
           setStorageUsed(`${(storage / (1024 * 1024)).toFixed(2)} MB`);
           addSystemNotification("💾 Auto-backup successful (POS state saved locally)");
@@ -796,6 +1013,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     localStorage.setItem('qr_active_session', JSON.stringify(activeSession));
   }, [activeSession]);
+  useEffect(() => {
+    localStorage.setItem('qr_active_customer_session', JSON.stringify(activeCustomerSession));
+  }, [activeCustomerSession]);
   useEffect(() => {
     localStorage.setItem('qr_receipts', JSON.stringify(receipts));
   }, [receipts]);
@@ -856,7 +1076,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       let currentRests = dbRests;
       if (!dbRests || dbRests.length === 0) {
         addSystemNotification("🌱 Supabase is empty. Seeding mock dataset...");
-        
+
         // 1. Seed Restaurants
         const { data: seededRests, error: seedRestErr } = await supabase
           .from('restaurants')
@@ -958,10 +1178,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       const { data: dbTables } = await supabase.from('restaurant_tables').select('*');
       const { data: dbCats } = await supabase.from('menu_categories').select('*');
       const { data: dbItems } = await supabase.from('menu_items').select('*');
+      const { data: dbVariants } = await supabase.from('menu_variants').select('*');
+      const { data: dbAddons } = await supabase.from('menu_addons').select('*');
       const { data: dbSessions } = await supabase.from('table_sessions').select('*');
       const { data: dbOrders } = await supabase.from('orders').select('*');
       const { data: dbCoupons } = await supabase.from('coupons').select('*');
       let { data: dbProfiles } = await supabase.from('profiles').select('*');
+      const { data: dbWaiterReqs } = await supabase.from('waiter_requests').select('*');
+      const { data: dbCustSessions } = await supabase.from('customer_sessions').select('*');
 
       if (!dbProfiles || dbProfiles.length === 0) {
         const { error: seedProfileErr } = await supabase
@@ -1038,7 +1262,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           address: b.address,
           phone: b.phone || '',
           isActive: b.status === 'active',
-          isDefault: b.is_default || false
+          isDefault: b.is_default || false,
+          qrMultiDeviceEnabled: b.qr_multi_device_enabled !== false,
+          qrMaxDevicesPerTable: b.qr_max_devices_per_table !== undefined && b.qr_max_devices_per_table !== null ? Number(b.qr_max_devices_per_table) : null,
+          qrCustomerSessionTimeoutMinutes: b.qr_customer_session_timeout_minutes ? Number(b.qr_customer_session_timeout_minutes) : 30,
+          qrMenuLoadingStrategy: b.qr_menu_loading_strategy || 'fresh'
         })));
       }
       if (dbTables) {
@@ -1064,24 +1292,36 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         })));
       }
       if (dbItems) {
-        setMenuItems(dbItems.map((item: any) => ({
-          id: item.id,
-          restaurantId: item.restaurant_id,
-          categoryId: item.category_id,
-          name: item.name,
-          description: item.description || '',
-          price: Number(item.price),
-          image: item.image || '',
-          isVeg: item.veg !== false,
-          isAvailable: item.available !== false,
-          isPopular: item.popular || false,
-          isSpicy: false,
-          isSweet: false,
-          isSpecial: false,
-          prepTimeMinutes: item.preparation_time || 15,
-          variants: [],
-          addons: []
-        })));
+        setMenuItems(dbItems.map((item: any) => {
+          const itemVariants = dbVariants ? dbVariants.filter((v: any) => v.menu_item_id === item.id) : [];
+          const itemAddons = dbAddons ? dbAddons.filter((a: any) => a.restaurant_id === item.restaurant_id) : [];
+          return {
+            id: item.id,
+            restaurantId: item.restaurant_id,
+            categoryId: item.category_id,
+            name: item.name,
+            description: item.description || '',
+            price: Number(item.price),
+            image: item.image || '',
+            isVeg: item.veg !== false,
+            isAvailable: item.available !== false,
+            isPopular: item.popular || false,
+            isSpicy: false,
+            isSweet: false,
+            isSpecial: false,
+            prepTimeMinutes: item.preparation_time || 15,
+            variants: itemVariants.map((v: any) => ({
+              id: v.id,
+              name: v.name,
+              price: Number(v.price)
+            })),
+            addons: itemAddons.map((a: any) => ({
+              id: a.id,
+              name: a.name,
+              price: Number(a.price)
+            }))
+          };
+        }));
       }
       if (dbCoupons) {
         setCoupons(dbCoupons.map((c: any) => ({
@@ -1111,6 +1351,24 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           totalBill: 0
         })));
       }
+      if (dbWaiterReqs && dbSessions) {
+        setWaiterRequests(dbWaiterReqs.map((r: any) => mapDbToWaiterRequest(r as DbWaiterRequest, dbSessions, dbTables || [])));
+      }
+      if (dbCustSessions) {
+        setCustomerSessions(dbCustSessions.map((cs: any) => ({
+          id: cs.id,
+          tableSessionId: cs.table_session_id,
+          restaurantId: cs.restaurant_id,
+          branchId: cs.branch_id,
+          tableId: cs.table_id,
+          deviceToken: cs.device_token,
+          customerName: cs.customer_name || null,
+          customerPhone: cs.customer_phone || null,
+          createdAt: cs.created_at,
+          lastSeenAt: cs.last_seen_at,
+          status: cs.status
+        })));
+      }
       if (dbOrders) {
         const { data: dbOrderItems } = await supabase.from('order_items').select('*');
         setOrders(dbOrders.map((o: any) => {
@@ -1118,15 +1376,15 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
           const items = dbOrderItems ? dbOrderItems.filter((oi: any) => oi.order_id === o.id).map((oi: any) => {
             const menuItem = dbItems ? dbItems.find((i: any) => i.id === oi.menu_item_id) : null;
             return {
-               id: oi.id,
-               itemId: oi.menu_item_id,
-               name: menuItem ? menuItem.name : 'Unknown Item',
-               quantity: oi.quantity,
-               price: Number(oi.price),
-               selectedVariant: oi.variant ? (typeof oi.variant === 'string' ? JSON.parse(oi.variant) : oi.variant) : undefined,
-               selectedAddons: oi.addons ? (typeof oi.addons === 'string' ? JSON.parse(oi.addons) : oi.addons) : [],
-               specialInstructions: oi.notes || ''
-             };
+              id: oi.id,
+              itemId: oi.menu_item_id,
+              name: menuItem ? menuItem.name : 'Unknown Item',
+              quantity: oi.quantity,
+              price: Number(oi.price),
+              selectedVariant: oi.variant ? (typeof oi.variant === 'string' ? JSON.parse(oi.variant) : oi.variant) : undefined,
+              selectedAddons: oi.addons ? (typeof oi.addons === 'string' ? JSON.parse(oi.addons) : oi.addons) : [],
+              specialInstructions: oi.notes || ''
+            };
           }) : [];
 
           return {
@@ -1191,9 +1449,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (pendingActions.length > 0) {
         setShowSyncPrompt(true);
       }
+      recordApiSuccess();
     } catch (err: any) {
       console.error("Supabase load error:", err.message);
-      setIsOffline(true);
+      recordApiError(err);
       await loadCachesFromIndexedDB();
     }
   };
@@ -1204,24 +1463,24 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       switch (type) {
         case 'CREATE_SESSION': {
           const session = data;
-          
+
           // Conflict detection
           const { data: serverSessions, error: checkErr } = await supabase
             .from('table_sessions')
             .select('*')
             .eq('table_id', session.tableId)
             .eq('status', 'Active');
-            
+
           if (checkErr) throw checkErr;
-          
+
           if (serverSessions && serverSessions.length > 0 && serverSessions[0].id !== session.id) {
             // Fetch table name
             const { data: tbl } = await supabase.from('restaurant_tables').select('table_name').eq('id', session.tableId).single();
             const tableNumber = tbl ? tbl.table_name : '00';
-            
+
             // Get local orders for this session
             const localOrders = orders.filter(o => o.sessionId === session.id);
-            
+
             // Fetch server orders
             const { data: sOrders } = await supabase.from('orders').select('*').eq('session_id', serverSessions[0].id);
             let serverOrdersMapped: any[] = [];
@@ -1241,7 +1500,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
               localOrders,
               serverOrders: serverOrdersMapped
             });
-            
+
             return false;
           }
 
@@ -1268,13 +1527,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
         case 'ADD_ITEMS': {
           const order = data;
-          
+
           // Duplicate protection
           const { data: existing } = await supabase
             .from('orders')
             .select('id')
             .eq('id', order.id);
-            
+
           if (existing && existing.length > 0) {
             break;
           }
@@ -1310,7 +1569,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
               notes: it.specialInstructions || null
             })));
           if (itemsErr) throw itemsErr;
-          
+
           break;
         }
 
@@ -1356,7 +1615,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             .from('payments')
             .select('id')
             .eq('transaction_id', offline_uuid || '');
-            
+
           if (existingPay && existingPay.length > 0) {
             break;
           }
@@ -1382,13 +1641,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             payment_status: 'completed',
             ended_at: new Date().toISOString()
           }).eq('id', sessionId);
-          
+
           const sessOrders = orders.filter((o) => o.sessionId === sessionId);
           const tblId = sessOrders[0]?.tableId || selectedTableId;
-          
+
           await supabase.from('restaurant_tables').update({ status: 'Cleaning' }).eq('id', tblId);
           await supabase.from('orders').update({ status: 'completed' }).eq('session_id', sessionId);
-          
+
           break;
         }
 
@@ -1411,9 +1670,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         case 'TABLE_UPDATE': {
           const { tableId, status } = data;
           const mappedStatus = status === 'available' ? 'Available' :
-                               status === 'occupied' ? 'Occupied' :
-                               status === 'bill_requested' ? 'Bill Requested' :
-                               status === 'cleaning' ? 'Cleaning' : 'Reserved';
+            status === 'occupied' ? 'Occupied' :
+              status === 'bill_requested' ? 'Bill Requested' :
+                status === 'cleaning' ? 'Cleaning' : 'Reserved';
           await supabase.from('restaurant_tables').update({ status: mappedStatus }).eq('id', tableId);
           break;
         }
@@ -1421,8 +1680,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       return true;
     } catch (err: any) {
       console.error(`Error processing action ${type}:`, err.message);
-      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('network'))) {
-        setIsOffline(true);
+      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('network') || err.message.includes('timeout'))) {
+        recordApiError(err);
         return false;
       }
       return true;
@@ -1433,7 +1692,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     if (isSyncing) return;
     setIsSyncing(true);
     addSystemNotification("🔄 Syncing offline transactions to Supabase...");
-    
+
     try {
       const actions = await getPendingActions();
       if (actions.length === 0) {
@@ -1472,14 +1731,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const resolveConflict = async (resolution: 'merge' | 'keepServer') => {
     if (!activeConflict) return;
-    
+
     const { id, localSession, serverSession } = activeConflict;
-    
+
     try {
       if (resolution === 'merge') {
         setOrders(prev => prev.map(o => o.sessionId === localSession.id ? { ...o, sessionId: serverSession.id } : o));
         setTableSessions(prev => prev.map(s => s.id === localSession.id ? { ...s, isActive: false, status: 'COMPLETED' } : s));
-        
+
         // Rewrite session ID references in IndexedDB outbox
         const actions = await getPendingActions();
         for (const action of actions) {
@@ -1488,14 +1747,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             await saveCache('offline_outbox', action); // Overwrites the record
           }
         }
-        
+
         await removeAction(id);
         addSystemNotification(`🔀 Merged offline orders into Server Session (${serverSession.id.substr(-4)})`);
 
       } else if (resolution === 'keepServer') {
         setTableSessions(prev => prev.filter(s => s.id !== localSession.id));
         setOrders(prev => prev.filter(o => o.sessionId !== localSession.id));
-        
+
         const actions = await getPendingActions();
         for (const action of actions) {
           if (action.id === id || (action.data && (action.data.sessionId === localSession.id || action.data.session_id === localSession.id))) {
@@ -1628,7 +1887,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             if (prev.some((x) => x.id === o.id)) return prev;
             return [newOrder, ...prev];
           });
-          
+
           addSystemNotification(`⚡ New order placed for Table ${tbl ? tbl.tableNumber : '00'}!`);
         } else if (payload.eventType === 'UPDATE') {
           const o = payload.new;
@@ -1647,10 +1906,91 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       })
       .subscribe();
 
+    const waiterRequestChannel = supabase
+      .channel('realtime:waiter_requests')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'waiter_requests' }, async (payload) => {
+        if (payload.eventType === 'INSERT') {
+          const r = payload.new;
+          const { data: s } = await supabase.from('table_sessions').select('*').eq('id', r.session_id).maybeSingle();
+          if (s) {
+            const { data: t } = await supabase.from('restaurant_tables').select('*').eq('id', s.table_id).maybeSingle();
+            const newReq: WaiterRequest = {
+              id: r.id,
+              sessionId: r.session_id,
+              restaurantId: s.restaurant_id,
+              branchId: s.branch_id,
+              tableId: s.table_id,
+              tableNumber: t ? t.table_name : '00',
+              type: mapDbToFrontendRequestType(r.type),
+              status: r.status as 'pending' | 'resolved',
+              createdAt: r.requested_at,
+            };
+            setWaiterRequests((prev) => {
+              if (prev.some((x) => x.id === r.id)) return prev;
+              return [newReq, ...prev];
+            });
+
+            if (newReq.type === ServiceRequestType.REQUEST_BILL) {
+              setTables((prev) =>
+                prev.map((tbl) => (tbl.id === s.table_id ? { ...tbl, status: TableStatus.BILL_REQUESTED } : tbl))
+              );
+            }
+          }
+        } else if (payload.eventType === 'UPDATE') {
+          const r = payload.new;
+          setWaiterRequests((prev) =>
+            prev.map((x) => (x.id === r.id ? { ...x, status: r.status as 'pending' | 'resolved' } : x))
+          );
+        } else if (payload.eventType === 'DELETE') {
+          setWaiterRequests((prev) => prev.filter((x) => x.id !== payload.old.id));
+        }
+      })
+      .subscribe();
+
+    const customerSessionChannel = supabase
+      .channel('realtime:customer_sessions')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'customer_sessions' }, (payload) => {
+        if (payload.eventType === 'INSERT') {
+          const cs = payload.new;
+          const newSession: CustomerSession = {
+            id: cs.id,
+            tableSessionId: cs.table_session_id,
+            restaurantId: cs.restaurant_id,
+            branchId: cs.branch_id,
+            tableId: cs.table_id,
+            deviceToken: cs.device_token,
+            customerName: cs.customer_name || null,
+            customerPhone: cs.customer_phone || null,
+            createdAt: cs.created_at,
+            lastSeenAt: cs.last_seen_at,
+            status: cs.status
+          };
+          setCustomerSessions((prev) => {
+            if (prev.some((x) => x.id === cs.id)) return prev;
+            return [...prev, newSession];
+          });
+        } else if (payload.eventType === 'UPDATE') {
+          const cs = payload.new;
+          setCustomerSessions((prev) =>
+            prev.map((x) => x.id === cs.id ? {
+              ...x,
+              customerName: cs.customer_name || null,
+              customerPhone: cs.customer_phone || null,
+              status: cs.status
+            } : x)
+          );
+        } else if (payload.eventType === 'DELETE') {
+          setCustomerSessions((prev) => prev.filter((x) => x.id !== payload.old.id));
+        }
+      })
+      .subscribe();
+
     return () => {
       supabase.removeChannel(sessionChannel);
       supabase.removeChannel(tableChannel);
       supabase.removeChannel(orderChannel);
+      supabase.removeChannel(waiterRequestChannel);
+      supabase.removeChannel(customerSessionChannel);
     };
   }, []);
 
@@ -1670,7 +2010,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       await supabase.from('restaurants').delete().neq('id', '00000000-0000-0000-0000-000000000000');
 
       await syncWithSupabase();
-      
+
       setWaiterRequests([]);
       setFeedbacks([]);
       setActiveSession(null);
@@ -1694,106 +2034,346 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return token;
   };
 
-  // Simulation: Customer scans QR Code
-  const customerScanQR = async (restaurantId: string, branchId: string, tableId: string) => {
+  // Customer QR Initialization & Menu Loading Pipeline (Single Entry Point)
+  const initializeCustomerQR = async (
+    restaurantId: string,
+    branchId: string,
+    tableId: string
+  ) => {
     setSelectedRestaurantId(restaurantId);
     setSelectedBranchId(branchId);
     setSelectedTableId(tableId);
 
-    const tbl = tables.find((t) => t.id === tableId);
+    let deviceToken = localStorage.getItem('qr_device_token');
+    if (!deviceToken) {
+      deviceToken = crypto.randomUUID();
+      localStorage.setItem('qr_device_token', deviceToken);
+    }
 
-    try {
-      const { data: dbSessions } = await supabase
-        .from('table_sessions')
-        .select('*')
-        .eq('table_id', tableId)
-        .eq('status', 'Active')
-        .limit(1);
+    const lockKey = `${restaurantId}_${branchId}_${tableId}_${deviceToken}`;
+    if (customerInitRef.current === lockKey && (customerMenuStatus === 'loading' || customerMenuStatus === 'ready')) {
+      console.log("[QR_INIT] Already initialized or loading this QR session, skipping duplicate call.");
+      return;
+    }
+    customerInitRef.current = lockKey;
 
-      if (dbSessions && dbSessions.length > 0) {
-        const s = dbSessions[0];
-        const restoredSess: TableSession = {
-          id: s.id,
-          tableId: s.table_id,
-          restaurantId: s.restaurant_id,
-          branchId: s.branch_id,
-          customerName: s.customer_name || '',
-          customerPhone: s.customer_phone || '',
-          joinedAt: s.started_at,
-          startedAt: s.started_at,
-          endedAt: s.ended_at,
-          isActive: s.status === 'Active',
-          status: s.status,
-          paymentStatus: s.payment_status,
-          totalBill: 0
-        };
-        setActiveSession(restoredSess);
-        setTableSessions((prev) => prev.map((x) => x.id === restoredSess.id ? restoredSess : x));
-        addSystemNotification(`📲 Restored active session on Table ${tbl?.tableNumber || ''}`);
-      } else {
-        const newSessId = crypto.randomUUID();
-        const newSessToken = `token_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        const { data: newSess, error } = await supabase
+    setCustomerMenuStatus('loading');
+    setCustomerMenuError(null);
+
+    const currentRequestId = ++menuRequestIdRef.current;
+
+    const maxRetries = 3;
+    let attempt = 0;
+    let delay = 500;
+
+    const performInitialization = async (): Promise<boolean> => {
+      try {
+        console.log(`[QR_INIT] [ATTEMPT ${attempt + 1}] Starting QR scan & menu sync for table: ${tableId}`);
+
+        // 1. Resolve active table session from DB
+        let activeTableSess: any = null;
+        const { data: dbSessions, error: sessionError } = await supabase
           .from('table_sessions')
-          .insert([{
-            id: newSessId,
-            session_token: newSessToken,
-            table_id: tableId,
-            restaurant_id: restaurantId,
-            branch_id: branchId,
-            customer_name: '',
-            customer_phone: '',
-            status: 'Active',
-            payment_status: 'pending'
-          }])
-          .select()
-          .single();
-        if (error) throw error;
+          .select('*')
+          .eq('table_id', tableId)
+          .eq('status', 'Active')
+          .limit(1);
 
-        const createdSess: TableSession = {
-          id: newSess.id,
-          tableId: newSess.table_id,
-          restaurantId: newSess.restaurant_id,
-          branchId: newSess.branch_id,
-          customerName: newSess.customer_name || '',
-          customerPhone: newSess.customer_phone || '',
-          joinedAt: newSess.started_at,
-          startedAt: newSess.started_at,
-          endedAt: newSess.ended_at,
-          isActive: newSess.status === 'Active',
-          status: newSess.status,
-          paymentStatus: newSess.payment_status,
+        if (sessionError) throw sessionError;
+
+        if (dbSessions && dbSessions.length > 0) {
+          activeTableSess = dbSessions[0];
+        } else {
+          // Attempt optimistic insert with constraint violation fallback
+          const newSessId = crypto.randomUUID();
+          const newSessToken = `token_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+          const { data: newSess, error: insertErr } = await supabase
+            .from('table_sessions')
+            .insert([{
+              id: newSessId,
+              session_token: newSessToken,
+              table_id: tableId,
+              restaurant_id: restaurantId,
+              branch_id: branchId,
+              status: 'Active',
+              started_at: new Date().toISOString()
+            }])
+            .select()
+            .single();
+
+          if (insertErr) {
+            if (insertErr.code === '23505') {
+              const { data: refetchedSessions, error: refetchErr } = await supabase
+                .from('table_sessions')
+                .select('*')
+                .eq('table_id', tableId)
+                .eq('status', 'Active')
+                .limit(1);
+
+              if (refetchErr) throw refetchErr;
+              if (refetchedSessions && refetchedSessions.length > 0) {
+                activeTableSess = refetchedSessions[0];
+              } else {
+                throw new Error("Active table session could not be resolved.");
+              }
+            } else {
+              throw insertErr;
+            }
+          } else {
+            activeTableSess = newSess;
+          }
+        }
+
+        if (!activeTableSess) {
+          throw new Error("No active table session found.");
+        }
+
+        // 2. Resolve/create customer session
+        let activeCustSess = null;
+        const { data: dbCustSessions, error: custSessError } = await supabase
+          .from('customer_sessions')
+          .select('*')
+          .eq('table_session_id', activeTableSess.id)
+          .eq('device_token', deviceToken)
+          .limit(1);
+
+        if (custSessError) throw custSessError;
+
+        if (dbCustSessions && dbCustSessions.length > 0) {
+          activeCustSess = dbCustSessions[0];
+          // Update last_seen_at
+          await supabase
+            .from('customer_sessions')
+            .update({ last_seen_at: new Date().toISOString() })
+            .eq('id', activeCustSess.id);
+        } else {
+          // Check branch settings capacity limit
+          const branchSettings = branches.find((b) => b.id === activeTableSess.branch_id);
+          const isMultiDeviceEnabled = branchSettings?.qrMultiDeviceEnabled !== false;
+          let maxDevices = branchSettings?.qrMaxDevicesPerTable !== undefined && branchSettings.qrMaxDevicesPerTable !== null ? branchSettings.qrMaxDevicesPerTable : 5;
+
+          if (!isMultiDeviceEnabled) {
+            maxDevices = 1;
+          }
+
+          if (maxDevices !== null) {
+            const { data: siblingSessions } = await supabase
+              .from('customer_sessions')
+              .select('*')
+              .eq('table_session_id', activeTableSess.id)
+              .eq('status', 'active');
+
+            const activeCount = siblingSessions ? siblingSessions.length : 0;
+            if (activeCount >= maxDevices) {
+              alert("Maximum QR devices reached for this table.");
+              throw new Error("Maximum QR devices reached for this table.");
+            }
+          }
+
+          // Insert new customer session
+          const newCustSessId = crypto.randomUUID();
+          const { data: newCustSess, error: newCustSessErr } = await supabase
+            .from('customer_sessions')
+            .insert([{
+              id: newCustSessId,
+              table_session_id: activeTableSess.id,
+              restaurant_id: restaurantId,
+              branch_id: branchId,
+              table_id: tableId,
+              device_token: deviceToken,
+              customer_name: '',
+              customer_phone: '',
+              status: 'active'
+            }])
+            .select()
+            .single();
+
+          if (newCustSessErr) throw newCustSessErr;
+          activeCustSess = newCustSess;
+        }
+
+        // 3. Fetch menu categories and items for this restaurant and branch directly
+        console.log(`[QR_INIT] Loading categories and items for restaurant: ${restaurantId}`);
+        const { data: categoriesData, error: catError } = await supabase
+          .from('menu_categories')
+          .select('*')
+          .eq('restaurant_id', restaurantId);
+
+        if (catError) throw catError;
+
+        const { data: itemsData, error: itemError } = await supabase
+          .from('menu_items')
+          .select('*')
+          .eq('restaurant_id', restaurantId)
+          .eq('available', true);
+
+        if (itemError) throw itemError;
+
+        const { data: variantsData } = await supabase
+          .from('menu_variants')
+          .select('*');
+
+        const { data: addonsData } = await supabase
+          .from('menu_addons')
+          .select('*')
+          .eq('restaurant_id', restaurantId);
+
+        // Abort if request is stale
+        if (currentRequestId !== menuRequestIdRef.current) {
+          console.warn("[QR_INIT] Stale request detected, discarding results.");
+          return false;
+        }
+
+        // 4. Map both table session and customer session to states
+        const tbl = tables.find((t) => t.id === tableId);
+        const restoredTableSess: TableSession = {
+          id: activeTableSess.id,
+          tableId: activeTableSess.table_id,
+          restaurantId: activeTableSess.restaurant_id,
+          branchId: activeTableSess.branch_id,
+          customerName: activeCustSess.customer_name || '',
+          customerPhone: activeCustSess.customer_phone || '',
+          joinedAt: activeTableSess.started_at,
+          startedAt: activeTableSess.started_at,
+          endedAt: activeTableSess.ended_at,
+          isActive: activeTableSess.status === 'Active',
+          status: activeTableSess.status,
+          paymentStatus: activeTableSess.payment_status,
           totalBill: 0
         };
-        setTableSessions((prev) => [...prev, createdSess]);
-        setActiveSession(createdSess);
+
+        const restoredCustSess: CustomerSession = {
+          id: activeCustSess.id,
+          tableSessionId: activeCustSess.table_session_id,
+          restaurantId: activeCustSess.restaurant_id,
+          branchId: activeCustSess.branch_id,
+          tableId: activeCustSess.table_id,
+          deviceToken: activeCustSess.device_token,
+          customerName: activeCustSess.customer_name || null,
+          customerPhone: activeCustSess.customer_phone || null,
+          createdAt: activeCustSess.created_at,
+          lastSeenAt: activeCustSess.last_seen_at,
+          status: activeCustSess.status
+        };
+
+        setActiveSession(restoredTableSess);
+        setActiveCustomerSession(restoredCustSess);
+        setTableSessions((prev) => {
+          if (prev.some((x) => x.id === restoredTableSess.id)) {
+            return prev.map((x) => x.id === restoredTableSess.id ? restoredTableSess : x);
+          }
+          return [...prev, restoredTableSess];
+        });
         setCart([]);
         setActiveCoupon(null);
-        addSystemNotification(`📲 Generated new table session.`);
+        addSystemNotification(`📲 Checked into Table ${tbl?.tableNumber || ''} as ${restoredCustSess.customerName || 'Guest'}`);
+
+        // 5. Store local state for menu catalog
+        if (categoriesData) {
+          setMenuCategories(categoriesData.map((c: any) => ({
+            id: c.id,
+            restaurantId: c.restaurant_id,
+            name: c.name,
+            icon: c.icon,
+            sortOrder: c.sort_order,
+            isActive: c.is_active
+          })));
+        }
+
+        if (itemsData) {
+          setMenuItems(itemsData.map((item: any) => {
+            const itemVariants = variantsData ? variantsData.filter((v: any) => v.menu_item_id === item.id) : [];
+            const itemAddons = addonsData ? addonsData.filter((a: any) => a.restaurant_id === item.restaurant_id) : [];
+            return {
+              id: item.id,
+              restaurantId: item.restaurant_id,
+              categoryId: item.category_id,
+              name: item.name,
+              description: item.description || '',
+              price: Number(item.price),
+              image: item.image || '',
+              isVeg: item.veg !== false,
+              isAvailable: item.available !== false,
+              isPopular: item.popular || false,
+              isSpicy: false,
+              isSweet: false,
+              isSpecial: false,
+              prepTimeMinutes: item.preparation_time || 15,
+              variants: itemVariants.map((v: any) => ({
+                id: v.id,
+                name: v.name,
+                price: Number(v.price)
+              })),
+              addons: itemAddons.map((a: any) => ({
+                id: a.id,
+                name: a.name,
+                price: Number(a.price)
+              }))
+            };
+          }));
+        }
+
+        console.log(`[QR_INIT] Loaded ${categoriesData?.length || 0} categories, ${itemsData?.length || 0} items.`);
+        return true;
+      } catch (err: any) {
+        console.error(`[QR_INIT] Supabase query failed: ${err.message}`, err);
+        throw err;
       }
-    } catch (err: any) {
-      console.error("Failed to scan QR / join session:", err.message);
+    };
+
+    while (attempt < maxRetries) {
+      try {
+        const success = await performInitialization();
+        if (success) {
+          // Verify with actual loaded response data to avoid React state batching delay
+          const { data: freshCheck } = await supabase
+            .from('menu_items')
+            .select('id')
+            .eq('restaurant_id', restaurantId)
+            .eq('available', true)
+            .limit(1);
+
+          setCustomerMenuStatus(freshCheck && freshCheck.length > 0 ? 'ready' : 'empty');
+          setCustomerMenuLastLoadedAt(new Date().toISOString());
+          return;
+        }
+        return;
+      } catch (err: any) {
+        attempt++;
+        if (attempt >= maxRetries) {
+          setCustomerMenuStatus('error');
+          setCustomerMenuError(err.message || "Failed to initialize menu");
+          return;
+        }
+        console.warn(`[QR_INIT] Attempt ${attempt} failed, retrying in ${delay}ms...`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay *= 2;
+      }
     }
   };
 
   // Simulation: Customer Enters Guest Details
   const customerEnterDetails = async (name: string, phone?: string) => {
-    if (!activeSession) return;
+    if (!activeSession || !activeCustomerSession) return;
 
-    const updatedSess = { ...activeSession, customerName: name || 'Guest', customerPhone: phone };
+    const updatedCustSess = { ...activeCustomerSession, customerName: name, customerPhone: phone || null };
+    const updatedSess = { ...activeSession, customerName: name, customerPhone: phone || '' };
+
+    setActiveCustomerSession(updatedCustSess);
     setActiveSession(updatedSess);
     setTableSessions((prev) => prev.map((s) => s.id === activeSession.id ? updatedSess : s));
     setTables((prev) => prev.map((t) => t.id === activeSession.tableId ? { ...t, status: TableStatus.OCCUPIED } : t));
 
     try {
-      const { error: sessErr } = await supabase
-        .from('table_sessions')
+      // Store guest details ONLY in customer_sessions
+      const { error: custErr } = await supabase
+        .from('customer_sessions')
         .update({
-          customer_name: name || 'Guest',
-          customer_phone: phone
+          customer_name: name,
+          customer_phone: phone || null
         })
-        .eq('id', activeSession.id);
-      if (sessErr) throw sessErr;
+        .eq('id', activeCustomerSession.id);
+      if (custErr) throw custErr;
 
       const { error: tblErr } = await supabase
         .from('restaurant_tables')
@@ -1891,9 +2471,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     if (cartSubtotal < coupon.minOrderAmount) {
       return {
         success: false,
-        message: `Minimum order of ${
-          restaurants.find((r) => r.id === selectedRestaurantId)?.currency || '₹'
-        }${coupon.minOrderAmount} required.`,
+        message: `Minimum order of ${restaurants.find((r) => r.id === selectedRestaurantId)?.currency || '₹'
+          }${coupon.minOrderAmount} required.`,
       };
     }
 
@@ -1908,19 +2487,38 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   // Simulation: Customer places order
   const customerPlaceOrder = async () => {
-    if (!activeSession || cart.length === 0) return;
+    if (!activeSession || !activeCustomerSession || cart.length === 0) return;
 
-    // Validate the active session token (Security requirement)
-    const sessionInDb = tableSessions.find((s) => s.id === activeSession.id);
-    if (!sessionInDb || !sessionInDb.isActive) {
+    // Validate the active table session directly from DB
+    const { data: sessionInDb, error: sessErr } = await supabase
+      .from('table_sessions')
+      .select('*')
+      .eq('id', activeSession.id)
+      .maybeSingle();
+
+    if (sessErr || !sessionInDb || sessionInDb.status !== 'Active') {
       alert("Session expired. Please scan the QR code again.");
       setActiveSession(null);
+      setActiveCustomerSession(null);
       setCart([]);
       return;
     }
 
+    // Validate the customer session directly from DB
+    const { data: customerSessionInDb, error: custErr } = await supabase
+      .from('customer_sessions')
+      .select('*')
+      .eq('id', activeCustomerSession.id)
+      .maybeSingle();
+
+    if (custErr || !customerSessionInDb || customerSessionInDb.status !== 'active') {
+      alert("Customer session invalid. Please check in again.");
+      setActiveCustomerSession(null);
+      return;
+    }
+
     // Resolve details purely from the valid session token
-    const rest = restaurants.find((r) => r.id === sessionInDb.restaurantId);
+    const rest = restaurants.find((r) => r.id === sessionInDb.restaurant_id);
     if (!rest) return;
 
     // Calculate billing
@@ -1963,6 +2561,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       specialInstructions: c.specialInstructions,
     }));
 
+    const guestName = customerSessionInDb.customer_name || 'Guest';
+
     const newOrder: Order = {
       id: orderId,
       sessionId: activeSession.id,
@@ -1979,6 +2579,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       totalAmount,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      addedBy: guestName,
+      customerSessionId: activeCustomerSession.id
     };
 
     // Append to global orders list
@@ -2006,6 +2608,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         .insert([{
           id: orderId,
           session_id: activeSession.id,
+          customer_session_id: activeCustomerSession.id,
           restaurant_id: activeSession.restaurantId,
           branch_id: activeSession.branchId,
           table_id: activeSession.tableId,
@@ -2033,7 +2636,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (itemsErr) throw itemsErr;
 
       addSystemNotification(
-        `🔔 NEW ORDER! Table ${tbl?.tableNumber || '00'} placed an order of ${rest.currency}${totalAmount}.`
+        `🔔 NEW ORDER! Table ${tbl?.tableNumber || '00'} placed an order of ${rest.currency}${totalAmount} by ${guestName}.`
       );
     } catch (err: any) {
       console.error("Failed to place order in Supabase:", err.message);
@@ -2041,52 +2644,146 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   };
 
   // Customer triggers Water/Waiter/Tissue/Bill Request
-  const customerRequestService = (type: ServiceRequestType) => {
-    if (!activeSession) return;
-
-    // Validate the active session token (Security requirement)
-    const sessionInDb = tableSessions.find((s) => s.id === activeSession.id);
-    if (!sessionInDb || !sessionInDb.isActive || sessionInDb.status !== 'ACTIVE') {
-      alert("Session expired. Please scan the QR code again.");
-      setActiveSession(null);
-      setCart([]);
-      return;
+  const customerRequestService = async (type: ServiceRequestType): Promise<{
+    success: boolean;
+    requestId?: string;
+    alreadyExists?: boolean;
+    code?: string;
+    message?: string;
+  }> => {
+    if (!activeSession || !activeCustomerSession) {
+      return { success: false, code: 'NO_ACTIVE_SESSION', message: 'No active session.' };
     }
 
-    const tbl = tables.find((t) => t.id === sessionInDb.tableId);
-    if (!tbl) return;
+    try {
+      // 1. Fetch latest table session status directly from DB to verify if active
+      const { data: sessionInDb, error: sessErr } = await supabase
+        .from('table_sessions')
+        .select('*')
+        .eq('id', activeSession.id)
+        .maybeSingle();
 
-    const requestName =
-      type === ServiceRequestType.CALL_WAITER
-        ? 'Waiter Call'
-        : type === ServiceRequestType.REQUEST_WATER
-        ? 'Water Bottle'
-        : type === ServiceRequestType.REQUEST_TISSUE
-        ? 'Tissue Box'
-        : 'Final Bill';
+      if (sessErr || !sessionInDb || sessionInDb.status !== 'Active') {
+        alert("Session expired. Please scan the QR code again.");
+        setActiveSession(null);
+        setActiveCustomerSession(null);
+        setCart([]);
+        return { success: false, code: 'SESSION_EXPIRED', message: 'Session expired.' };
+      }
 
-    const newReq: WaiterRequest = {
-      id: `req_${Date.now()}`,
-      sessionId: sessionInDb.id,
-      restaurantId: sessionInDb.restaurantId,
-      branchId: sessionInDb.branchId,
-      tableId: sessionInDb.tableId,
-      tableNumber: tbl.tableNumber,
-      type,
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-    };
+      // 2. Verify customer session exists and is active
+      const { data: customerSessionInDb, error: custErr } = await supabase
+        .from('customer_sessions')
+        .select('*')
+        .eq('id', activeCustomerSession.id)
+        .maybeSingle();
 
-    setWaiterRequests((prev) => [newReq, ...prev]);
+      if (custErr || !customerSessionInDb || customerSessionInDb.status !== 'active') {
+        alert("Customer session invalid. Please check in again.");
+        setActiveCustomerSession(null);
+        return { success: false, code: 'CUSTOMER_SESSION_INVALID', message: 'Customer session invalid.' };
+      }
 
-    // If requesting bill, update Table status to BILL_REQUESTED
-    if (type === ServiceRequestType.REQUEST_BILL) {
-      setTables((prev) =>
-        prev.map((t) => (t.id === sessionInDb.tableId ? { ...t, status: TableStatus.BILL_REQUESTED } : t))
-      );
+      // 3. Duplicate protection check in DB
+      const mappedRequestType = mapFrontendToDbRequestType(type);
+      const { data: existingReq, error: existErr } = await supabase
+        .from('waiter_requests')
+        .select('*')
+        .eq('session_id', activeSession.id)
+        .eq('type', mappedRequestType)
+        .eq('status', 'pending')
+        .maybeSingle();
+
+      if (existErr) throw existErr;
+
+      if (existingReq) {
+        return {
+          success: true,
+          requestId: existingReq.id,
+          alreadyExists: true,
+          message: "Request already sent."
+        };
+      }
+
+      // 4. Validate Table exists locally
+      const tbl = tables.find((t) => t.id === sessionInDb.table_id);
+      if (!tbl) {
+        return { success: false, code: 'TABLE_NOT_FOUND', message: 'Table not found.' };
+      }
+
+      const newReqId = crypto.randomUUID();
+      const newReq: WaiterRequest = {
+        id: newReqId,
+        sessionId: sessionInDb.id,
+        restaurantId: sessionInDb.restaurant_id,
+        branchId: sessionInDb.branch_id,
+        tableId: sessionInDb.table_id,
+        tableNumber: tbl.tableNumber,
+        type,
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+      };
+
+      // Optimistic state update
+      setWaiterRequests((prev) => [newReq, ...prev]);
+
+      if (type === ServiceRequestType.REQUEST_BILL) {
+        setTables((prev) =>
+          prev.map((t) => (t.id === sessionInDb.table_id ? { ...t, status: TableStatus.BILL_REQUESTED } : t))
+        );
+        // Update table status in Supabase
+        await supabase
+          .from('restaurant_tables')
+          .update({ status: 'Bill Requested' })
+          .eq('id', sessionInDb.table_id);
+      }
+
+      // 5. Insert request to Supabase
+      const { error: insErr } = await supabase
+        .from('waiter_requests')
+        .insert([{
+          id: newReqId,
+          session_id: sessionInDb.id,
+          customer_session_id: activeCustomerSession.id,
+          type: mappedRequestType,
+          status: 'pending',
+          requested_at: new Date().toISOString()
+        }]);
+
+      if (insErr) {
+        // Handle postgres unique constraint violation if two clicks happen at the exact same time
+        if (insErr.code === '23505') {
+          const { data: refetchedReq } = await supabase
+            .from('waiter_requests')
+            .select('*')
+            .eq('session_id', activeSession.id)
+            .eq('type', mappedRequestType)
+            .eq('status', 'pending')
+            .maybeSingle();
+
+          if (refetchedReq) {
+            return {
+              success: true,
+              requestId: refetchedReq.id,
+              alreadyExists: true,
+              message: "Request already sent."
+            };
+          }
+        }
+        throw insErr;
+      }
+
+      addSystemNotification(`⚡ Service Request Sent: Table ${tbl.tableNumber} requested [${mappedRequestType}].`);
+      return {
+        success: true,
+        requestId: newReqId,
+        alreadyExists: false
+      };
+
+    } catch (err: any) {
+      console.error("Failed to request service:", err.message);
+      return { success: false, code: 'UNKNOWN_ERROR', message: err.message };
     }
-
-    addSystemNotification(`⚡ Service Request Sent: Table ${tbl.tableNumber} requested [${requestName}].`);
   };
 
   // Staff order flow updates
@@ -2137,7 +2834,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   };
 
   // Waiter completes service requests
-  const waiterResolveRequest = (requestId: string) => {
+  const waiterResolveRequest = async (requestId: string) => {
     setWaiterRequests((prev) =>
       prev.map((r) => (r.id === requestId ? { ...r, status: 'resolved' as const } : r))
     );
@@ -2145,12 +2842,20 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     if (req) {
       addSystemNotification(`✅ Request resolved on Table ${req.tableNumber}`);
     }
+    try {
+      await supabase
+        .from('waiter_requests')
+        .update({ status: 'resolved', completed_at: new Date().toISOString() })
+        .eq('id', requestId);
+    } catch (err: any) {
+      console.error("Failed to resolve request in Supabase:", err.message);
+    }
   };
 
   // Cashier settles table session
   const cashierSettleTable = (sessionId: string, method: PaymentMethod) => {
     const sessOrders = orders.filter((o) => o.sessionId === sessionId);
-    
+
     const totalCollected = sessOrders.reduce((sum, o) => {
       if (o.status !== OrderStatus.CANCELLED) {
         return sum + o.totalAmount;
@@ -2182,17 +2887,23 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     if (activeSession && activeSession.id === sessionId) {
       setActiveSession(null);
     }
+    if (activeCustomerSession && activeCustomerSession.tableSessionId === sessionId) {
+      setActiveCustomerSession(null);
+    }
+    setCustomerSessions((prev) =>
+      prev.map((cs) => (cs.tableSessionId === sessionId ? { ...cs, status: 'inactive' } : cs))
+    );
 
     setTableSessions((prev) =>
       prev.map((s) =>
         s.id === sessionId
           ? {
-              ...s,
-              isActive: false,
-              endedAt: new Date().toISOString(),
-              status: 'COMPLETED',
-              paymentStatus: 'completed',
-            }
+            ...s,
+            isActive: false,
+            endedAt: new Date().toISOString(),
+            status: 'COMPLETED',
+            paymentStatus: 'completed',
+          }
           : s
       )
     );
@@ -2201,7 +2912,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
     if (isOffline) {
       const invoiceNumber = `OFF-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
-      
+
       const payment: Payment = {
         id: offlineUuid,
         orderIds: sessOrders.map((o) => o.id),
@@ -2265,6 +2976,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     supabase.from('table_sessions').update({ status: 'Completed', payment_status: 'completed', ended_at: new Date().toISOString() }).eq('id', sessionId).then();
     supabase.from('restaurant_tables').update({ status: 'Cleaning' }).eq('id', tblId).then();
     supabase.from('orders').update({ status: 'completed' }).eq('session_id', sessionId).then();
+    supabase.from('customer_sessions').update({ status: 'inactive' }).eq('table_session_id', sessionId).then();
+    supabase.from('waiter_requests').update({ status: 'resolved', completed_at: new Date().toISOString() }).eq('session_id', sessionId).then();
 
     addSystemNotification(
       `💳 Settled Session ${sessionId.substr(-4)} via [${method.toUpperCase()}]. Table placed in CLEANING state.`
@@ -2368,7 +3081,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       await queueAction('ADD_ITEMS', newOrder);
       await updatePendingCounts();
       addSystemNotification(`🔔 [OFFLINE] Items added locally to Table ${tbl?.tableNumber || '00'}!`);
-      return;
+      return newOrder;
     }
 
     try {
@@ -2417,13 +3130,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       );
     } catch (err: any) {
       console.error("Failed to add items to bill in Supabase:", err.message);
-      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('network'))) {
-        setIsOffline(true);
+      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('network') || err.message.includes('timeout'))) {
+        recordApiError(err);
         await queueAction('ADD_ITEMS', newOrder);
         await updatePendingCounts();
         addSystemNotification(`🔔 [OFFLINE FALLBACK] Items queued locally to Table ${tbl?.tableNumber || '00'}!`);
       }
     }
+    return newOrder;
   };
 
   const staffUpdateOrderItemQuantity = async (
@@ -2452,7 +3166,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     if (newQuantity <= 0) {
       priceDiff = -oldTotal;
       const remainingItems = order.items.filter((it) => it.id !== orderItemId);
-      
+
       if (remainingItems.length === 0) {
         updatedOrder = {
           ...order,
@@ -2552,8 +3266,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       addSystemNotification(`📝 Bill updated. Recalculated total.`);
     } catch (err: any) {
       console.error("Failed to update item in Supabase:", err.message);
-      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('network'))) {
-        setIsOffline(true);
+      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('network') || err.message.includes('timeout'))) {
+        recordApiError(err);
         await queueAction('UPDATE_ITEM', { orderId, orderItemId, newQuantity, updatedOrder });
         await updatePendingCounts();
         addSystemNotification(`[OFFLINE FALLBACK] Item update queued.`);
@@ -2638,7 +3352,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
   ): Receipt => {
     const activeRest = restaurants.find((r) => r.id === selectedRestaurantId) || restaurants[0];
     const sessOrders = orders.filter((o) => o.sessionId === sessionId && o.status !== OrderStatus.CANCELLED);
-    
+
     // Aggregated items
     const itemsMap: { [key: string]: { name: string; quantity: number; unitPrice: number; total: number } } = {};
     sessOrders.forEach((o) => {
@@ -2691,7 +3405,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
     // Check if there is already a receipt for this session to reuse the bill number
     const existingReceipt = receipts.find((r) => r.sessionId === sessionId);
-    
+
     let billNumber = '';
     if (existingReceipt) {
       billNumber = existingReceipt.billNumber;
@@ -3015,11 +3729,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       if (!updates.tableNumber.trim()) {
         return { success: false, error: 'Table name/number cannot be empty.' };
       }
-      
+
       const currentTable = tables.find((t) => t.id === tableId);
       const targetRestaurantId = updates.restaurantId || currentTable?.restaurantId;
       const targetBranchId = updates.branchId || currentTable?.branchId;
-      
+
       const isDuplicate = tables.some(
         (t) =>
           t.id !== tableId &&
@@ -3031,7 +3745,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         return { success: false, error: `Another table named "${updates.tableNumber}" already exists in this branch.` };
       }
     }
-    
+
     if (updates.seatingCapacity !== undefined && updates.seatingCapacity < 1) {
       return { success: false, error: 'Seating capacity must be at least 1.' };
     }
@@ -3061,7 +3775,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         return t;
       })
     );
-    
+
     addSystemNotification(`🪑 Table updated successfully.`);
 
     supabase.from('restaurant_tables').update({
@@ -3094,6 +3808,9 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       address: branch.address,
       phone: branch.phone,
       isActive: branch.isActive !== false,
+      qrMultiDeviceEnabled: true,
+      qrMaxDevicesPerTable: 5,
+      qrCustomerSessionTimeoutMinutes: 30
     };
     setBranches((prev) => [...prev, newBranch]);
     addSystemNotification(`📍 Branch "${branch.name}" created successfully.`);
@@ -3135,21 +3852,61 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     return { success: true };
   };
 
+  const adminUpdateBranchQrSettings = async (
+    branchId: string,
+    settings: {
+      qrMultiDeviceEnabled: boolean;
+      qrMaxDevicesPerTable: number | null;
+      qrCustomerSessionTimeoutMinutes: number;
+      qrMenuLoadingStrategy: 'fresh' | 'cache_refresh';
+    }
+  ) => {
+    // Local state update
+    setBranches((prev) =>
+      prev.map((b) =>
+        b.id === branchId
+          ? {
+              ...b,
+              qrMultiDeviceEnabled: settings.qrMultiDeviceEnabled,
+              qrMaxDevicesPerTable: settings.qrMaxDevicesPerTable,
+              qrCustomerSessionTimeoutMinutes: settings.qrCustomerSessionTimeoutMinutes,
+              qrMenuLoadingStrategy: settings.qrMenuLoadingStrategy,
+            }
+          : b
+      )
+    );
+
+    try {
+      const { error } = await supabase
+        .from('branches')
+        .update({
+          qr_multi_device_enabled: settings.qrMultiDeviceEnabled,
+          qr_max_devices_per_table: settings.qrMaxDevicesPerTable,
+          qr_customer_session_timeout_minutes: settings.qrCustomerSessionTimeoutMinutes,
+          qr_menu_loading_strategy: settings.qrMenuLoadingStrategy,
+        })
+        .eq('id', branchId);
+      if (error) throw error;
+      addSystemNotification("⚙️ QR Ordering settings saved successfully.");
+    } catch (err: any) {
+      console.error("Failed to update branch QR settings:", err.message);
+      addSystemNotification("⚠️ Failed to update QR settings: " + err.message);
+    }
+  };
+
   // Super Admin functions
   const superAdminToggleRestaurantStatus = (restaurantId: string, status: RestaurantStatus) => {
     setRestaurants((prev) => prev.map((r) => (r.id === restaurantId ? { ...r, status } : r)));
-    addSystemNotification(`🏛️ Restaurant Status for "${
-      restaurants.find((r) => r.id === restaurantId)?.name
-    }" updated to [${status.toUpperCase()}].`);
+    addSystemNotification(`🏛️ Restaurant Status for "${restaurants.find((r) => r.id === restaurantId)?.name
+      }" updated to [${status.toUpperCase()}].`);
 
     supabase.from('restaurants').update({ status }).eq('id', restaurantId).then();
   };
 
   const superAdminUpdateRestaurantPlan = (restaurantId: string, plan: SubscriptionPlan) => {
     setRestaurants((prev) => prev.map((r) => (r.id === restaurantId ? { ...r, plan } : r)));
-    addSystemNotification(`🏛️ Restaurant plan for "${
-      restaurants.find((r) => r.id === restaurantId)?.name
-    }" changed to [${plan}].`);
+    addSystemNotification(`🏛️ Restaurant plan for "${restaurants.find((r) => r.id === restaurantId)?.name
+      }" changed to [${plan}].`);
 
     supabase.from('restaurants').update({ subscription_plan: plan }).eq('id', restaurantId).then();
   };
@@ -3177,7 +3934,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       businessHours: restaurant.businessHours || '11:00 AM - 11:00 PM',
     };
     setRestaurants((prev) => [...prev, newRest]);
-    
+
     const bId = toUUID(`branch_${Date.now()}`);
     const mainBranch: Branch = {
       id: bId,
@@ -3289,6 +4046,40 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         return { success: false, error: 'Your staff account has been deactivated. Please contact your restaurant administrator.' };
       }
 
+      // CHECK RESTAURANT STATUS
+      if (loggedUser.role !== UserRole.SUPER_ADMIN && loggedUser.restaurantId) {
+        const { data: restData } = await supabase
+          .from('restaurants')
+          .select('*')
+          .eq('id', loggedUser.restaurantId)
+          .maybeSingle();
+
+        const restStatus = restData?.status || 'pending';
+        if (restStatus !== 'approved') {
+          const accessObj: RestaurantAccess = {
+            allowed: false,
+            status: restStatus as any,
+            reason: restStatus === 'pending'
+              ? 'Awaiting Super Admin approval'
+              : restStatus === 'rejected'
+              ? restData?.rejection_reason || 'Your restaurant registration has been rejected.'
+              : 'Your restaurant account has been suspended.',
+            updatedAt: restStatus === 'approved' ? restData?.approved_at : restStatus === 'rejected' ? restData?.rejected_at : restData?.suspended_at,
+            updatedBy: restStatus === 'approved' ? restData?.approved_by : restStatus === 'rejected' ? restData?.rejected_by : restData?.suspended_by,
+          };
+          setRestaurantAccess(accessObj);
+          await supabase.auth.signOut();
+          return {
+            success: false,
+            error: restStatus === 'pending'
+              ? 'Your restaurant registration is awaiting approval from the Super Admin. You will receive an email once your account has been approved.'
+              : restStatus === 'rejected'
+              ? `Your restaurant registration has been rejected. Reason: ${restData?.rejection_reason || 'Contact support'}`
+              : 'Your restaurant account has been suspended. Please contact support.'
+          };
+        }
+      }
+
       const userWithModules = {
         ...loggedUser,
         authorizedModules: getAuthorizedModulesForRole(loggedUser.role),
@@ -3315,7 +4106,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         else if (loggedUser.role === UserRole.CASHIER) setStaffSubRole('cashier');
         else if (loggedUser.role === UserRole.MANAGER) setStaffSubRole('dashboard');
         else if (loggedUser.role === UserRole.WAITER) setStaffSubRole('waiter');
-        
+
         if (loggedUser.restaurantId) setSelectedRestaurantId(loggedUser.restaurantId);
         if (loggedUser.branchId) {
           setSelectedBranchId(loggedUser.branchId);
@@ -3370,6 +4161,39 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             password: profilePassword
           };
 
+          // CHECK RESTAURANT STATUS FALLBACK
+          if (loggedUser.role !== UserRole.SUPER_ADMIN && loggedUser.restaurantId) {
+            const { data: restData } = await supabase
+              .from('restaurants')
+              .select('*')
+              .eq('id', loggedUser.restaurantId)
+              .maybeSingle();
+
+            const restStatus = restData?.status || 'pending';
+            if (restStatus !== 'approved') {
+              const accessObj: RestaurantAccess = {
+                allowed: false,
+                status: restStatus as any,
+                reason: restStatus === 'pending'
+                  ? 'Awaiting Super Admin approval'
+                  : restStatus === 'rejected'
+                  ? restData?.rejection_reason || 'Your restaurant registration has been rejected.'
+                  : 'Your restaurant account has been suspended.',
+                updatedAt: restStatus === 'approved' ? restData?.approved_at : restStatus === 'rejected' ? restData?.rejected_at : restData?.suspended_at,
+                updatedBy: restStatus === 'approved' ? restData?.approved_by : restStatus === 'rejected' ? restData?.rejected_by : restData?.suspended_by,
+              };
+              setRestaurantAccess(accessObj);
+              return {
+                success: false,
+                error: restStatus === 'pending'
+                  ? 'Your restaurant registration is awaiting approval from the Super Admin. You will receive an email once your account has been approved.'
+                  : restStatus === 'rejected'
+                  ? `Your restaurant registration has been rejected. Reason: ${restData?.rejection_reason || 'Contact support'}`
+                  : 'Your restaurant account has been suspended. Please contact support.'
+              };
+            }
+          }
+
           const userWithModules = {
             ...loggedUser,
             authorizedModules: getAuthorizedModulesForRole(loggedUser.role),
@@ -3407,7 +4231,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
             else if (loggedUser.role === UserRole.CASHIER) setStaffSubRole('cashier');
             else if (loggedUser.role === UserRole.MANAGER) setStaffSubRole('dashboard');
             else if (loggedUser.role === UserRole.WAITER) setStaffSubRole('waiter');
-            
+
             if (loggedUser.restaurantId) setSelectedRestaurantId(loggedUser.restaurantId);
             if (loggedUser.branchId) {
               setSelectedBranchId(loggedUser.branchId);
@@ -3464,7 +4288,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       else if (user.role === UserRole.CASHIER) setStaffSubRole('cashier');
       else if (user.role === UserRole.MANAGER) setStaffSubRole('dashboard');
       else if (user.role === UserRole.WAITER) setStaffSubRole('waiter');
-      
+
       if (user.restaurantId) setSelectedRestaurantId(user.restaurantId);
       if (user.branchId) {
         setSelectedBranchId(user.branchId);
@@ -3567,9 +4391,193 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
     updateAndPersistUsers((prev) => [...prev, newUser]);
     updateAndPersistCurrentUser(newUser);
     setCurrentRole('admin');
-    
+
     addSystemNotification(`📝 Created account for ${params.ownerName}. Please verify your email.`);
     return { success: true };
+  };
+
+  const sendPasswordResetEmail = async (email: string): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const redirectUrl = `${window.location.origin}/reset-password`;
+      const { error } = await supabase.auth.resetPasswordForEmail(
+        email.trim().toLowerCase(),
+        {
+          redirectTo: redirectUrl,
+        }
+      );
+      if (error) {
+        return { success: false, error: error.message };
+      }
+      addSystemNotification(`✉️ Password reset link requested for ${email}`);
+      return { success: true };
+    } catch (e: any) {
+      console.error("Password reset error:", e);
+      return { success: false, error: e.message || "An unexpected error occurred." };
+    }
+  };
+
+  const updatePassword = async (password: string): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const { error } = await supabase.auth.updateUser({
+        password,
+      });
+      if (error) {
+        return { success: false, error: error.message };
+      }
+      addSystemNotification(`🔑 Password successfully updated`);
+      return { success: true };
+    } catch (e: any) {
+      console.error("Update password error:", e);
+      return { success: false, error: e.message || "An unexpected error occurred." };
+    }
+  };
+
+  const approveRestaurant = async (id: string, notes?: string): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser || currentUser.role !== UserRole.SUPER_ADMIN) {
+      return { success: false, error: 'Access denied: Only Super Admins can approve restaurants.' };
+    }
+    try {
+      const nowStr = new Date().toISOString();
+      const { data: restData } = await supabase.from('restaurants').select('status').eq('id', id).maybeSingle();
+      const oldStatus = restData?.status || 'pending';
+      if (oldStatus === 'approved') {
+        return { success: false, error: 'Restaurant is already approved.' };
+      }
+
+      const { error: updateErr } = await supabase
+        .from('restaurants')
+        .update({
+          status: 'approved',
+          approved_by: currentUser.id,
+          approved_at: nowStr,
+          approval_notes: notes || ''
+        })
+        .eq('id', id);
+
+      if (updateErr) return { success: false, error: updateErr.message };
+
+      await supabase.from('restaurant_status_history').insert([{
+        restaurant_id: id,
+        old_status: oldStatus,
+        new_status: 'approved',
+        changed_by: currentUser.id,
+        notes: notes || 'Approved by Super Admin'
+      }]);
+
+      const branchId = toUUID(`branch_${Date.now()}`);
+      await supabase.from('branches').insert([{
+        id: branchId,
+        restaurant_id: id,
+        name: 'Main Branch',
+        address: 'Default Branch Address',
+        phone: '555-0101',
+        is_default: true,
+        status: 'active'
+      }]);
+
+      const { data: profiles } = await supabase.from('profiles').select('id, email').eq('restaurant_id', id);
+      if (profiles && profiles.length > 0) {
+        for (const prof of profiles) {
+          await supabase.from('profiles').update({ branch_id: branchId }).eq('id', prof.id);
+        }
+      }
+
+      await supabase.from('restaurant_tables').insert([
+        { restaurant_id: id, branch_id: branchId, table_name: 'Table 1', capacity: 4, status: 'Available' },
+        { restaurant_id: id, branch_id: branchId, table_name: 'Table 2', capacity: 4, status: 'Available' }
+      ]);
+
+      setRestaurants((prev) => prev.map((r) => r.id === id ? { ...r, status: RestaurantStatus.APPROVED, approvedBy: currentUser.id, approvedAt: nowStr, approvalNotes: notes } : r));
+      addSystemNotification(`🏛️ Approved restaurant and seeded default main branch and data.`);
+      return { success: true };
+    } catch (e: any) {
+      console.error(e);
+      return { success: false, error: e.message || 'An unexpected error occurred.' };
+    }
+  };
+
+  const rejectRestaurant = async (id: string, reason: string): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser || currentUser.role !== UserRole.SUPER_ADMIN) {
+      return { success: false, error: 'Access denied: Only Super Admins can reject registrations.' };
+    }
+    try {
+      const nowStr = new Date().toISOString();
+      const { data: restData } = await supabase.from('restaurants').select('status').eq('id', id).maybeSingle();
+      const oldStatus = restData?.status || 'pending';
+      if (oldStatus === 'rejected') {
+        return { success: false, error: 'Restaurant is already rejected.' };
+      }
+
+      const { error: updateErr } = await supabase
+        .from('restaurants')
+        .update({
+          status: 'rejected',
+          rejected_by: currentUser.id,
+          rejected_at: nowStr,
+          rejection_reason: reason
+        })
+        .eq('id', id);
+
+      if (updateErr) return { success: false, error: updateErr.message };
+
+      await supabase.from('restaurant_status_history').insert([{
+        restaurant_id: id,
+        old_status: oldStatus,
+        new_status: 'rejected',
+        changed_by: currentUser.id,
+        reason: reason,
+        notes: 'Rejected by Super Admin'
+      }]);
+
+      setRestaurants((prev) => prev.map((r) => r.id === id ? { ...r, status: RestaurantStatus.REJECTED, rejectedBy: currentUser.id, rejectedAt: nowStr, rejectionReason: reason } : r));
+      addSystemNotification(`🏛️ Rejected restaurant registration: ${reason}`);
+      return { success: true };
+    } catch (e: any) {
+      console.error(e);
+      return { success: false, error: e.message || 'An unexpected error occurred.' };
+    }
+  };
+
+  const suspendRestaurant = async (id: string, reason: string): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser || currentUser.role !== UserRole.SUPER_ADMIN) {
+      return { success: false, error: 'Access denied: Only Super Admins can suspend restaurants.' };
+    }
+    try {
+      const nowStr = new Date().toISOString();
+      const { data: restData } = await supabase.from('restaurants').select('status').eq('id', id).maybeSingle();
+      const oldStatus = restData?.status || 'pending';
+      if (oldStatus === 'suspended') {
+        return { success: false, error: 'Restaurant is already suspended.' };
+      }
+
+      const { error: updateErr } = await supabase
+        .from('restaurants')
+        .update({
+          status: 'suspended',
+          suspended_by: currentUser.id,
+          suspended_at: nowStr,
+          suspension_reason: reason
+        })
+        .eq('id', id);
+
+      if (updateErr) return { success: false, error: updateErr.message };
+
+      await supabase.from('restaurant_status_history').insert([{
+        restaurant_id: id,
+        old_status: oldStatus,
+        new_status: 'suspended',
+        changed_by: currentUser.id,
+        reason: reason,
+        notes: 'Suspended by Super Admin'
+      }]);
+
+      setRestaurants((prev) => prev.map((r) => r.id === id ? { ...r, status: RestaurantStatus.SUSPENDED, suspendedBy: currentUser.id, suspendedAt: nowStr, suspensionReason: reason } : r));
+      addSystemNotification(`🏛️ Suspended restaurant account.`);
+      return { success: true };
+    } catch (e: any) {
+      console.error(e);
+      return { success: false, error: e.message || 'An unexpected error occurred.' };
+    }
   };
 
   const logout = () => {
@@ -3605,8 +4613,34 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
   const onboardingSetupRestaurant = async (params: Partial<Restaurant>): Promise<{ success: boolean; error?: string }> => {
     if (!currentUser) return { success: false, error: 'No active user session.' };
-    
+
     const restId = toUUID(`rest_${Date.now()}`);
+    // Validate duplicates
+    if (currentUser.email) {
+      const { data: duplicateCheck, error: dupErr } = await supabase
+        .from('restaurants')
+        .select('id, email, gstin, fssai')
+        .or(`email.eq.${currentUser.email.toLowerCase().trim()}${params.gstin ? `,gstin.eq.${params.gstin}` : ''}${params.fssai ? `,fssai.eq.${params.fssai}` : ''}`)
+        .maybeSingle();
+
+      if (!dupErr && duplicateCheck) {
+        if (duplicateCheck.email === currentUser.email.toLowerCase().trim()) {
+          return { success: false, error: 'Email already registered to another restaurant.' };
+        }
+        if (params.gstin && duplicateCheck.gstin === params.gstin) {
+          return { success: false, error: 'A restaurant with this GSTIN is already registered.' };
+        }
+        if (params.fssai && duplicateCheck.fssai === params.fssai) {
+          return { success: false, error: 'A restaurant with this FSSAI Number is already registered.' };
+        }
+      }
+    }
+
+    const nowTime = new Date();
+    const dateStr = nowTime.toISOString().slice(0, 10).replace(/-/g, '');
+    const randomSeq = Math.floor(100000 + Math.random() * 900000);
+    const regNumber = `REG-${dateStr}-${randomSeq}`;
+
     const newRest: Restaurant = {
       id: restId,
       name: params.name || 'My Restaurant',
@@ -3616,8 +4650,11 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
       logo: params.logo || 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=120&auto=format&fit=crop&q=60',
       banner: 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800&auto=format&fit=crop&q=80',
       address: params.address || currentUser.businessAddress || 'Business Address',
-      status: RestaurantStatus.APPROVED,
+      status: RestaurantStatus.PENDING,
       plan: SubscriptionPlan.GROWTH,
+      registrationNumber: regNumber,
+      registeredAt: nowTime.toISOString(),
+      businessType: params.businessType || 'Restaurant',
       primaryColor: '#F59E0B',
       accentColor: '#10B981',
       currency: '₹',
@@ -3649,7 +4686,10 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         email: newRest.email,
         address: newRest.address,
         business_hours: newRest.businessHours,
-        owner_name: currentUser.fullName
+        owner_name: currentUser.fullName,
+        registration_number: newRest.registrationNumber,
+        registered_at: newRest.registeredAt,
+        business_type: newRest.businessType
       }]);
 
       if (restErr) {
@@ -3877,7 +4917,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
 
       if (error) {
         console.warn("Staff Supabase signup (Auth) failed, trying direct profile table insert fallback:", error.message);
-        
+
         const directId = toUUID(tempId);
         const { error: profileErr } = await supabase.from('profiles').insert([{
           id: directId,
@@ -3988,10 +5028,16 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         feedbacks,
         activeSession,
         tableSessions,
+        activeCustomerSession,
+        customerSessions,
+        customerMenuStatus,
+        customerMenuError,
+        customerMenuLastLoadedAt,
+        initializeCustomerQR,
         cart,
         activeCoupon,
         notifications,
-        
+
         // Billing Module Exposes
         receipts,
         billPrintLogs,
@@ -3999,14 +5045,14 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         addBillPrintLog,
         generateReceipt,
         updateReceiptStatus,
-        
+
         currentRole,
         selectedRestaurantId,
         selectedBranchId,
         selectedTableId,
         staffSubRole,
         isQrModalOpen,
-        
+
         setCurrentRole,
         setStaffSubRole,
         setSelectedRestaurantId,
@@ -4016,8 +5062,8 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         setTables,
         setTableSessions,
         setOrders,
-        
-        customerScanQR,
+
+        customerScanQR: initializeCustomerQR,
         customerEnterDetails,
         addToCart,
         removeFromCart,
@@ -4027,7 +5073,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         removeCoupon,
         customerPlaceOrder,
         customerRequestService,
-        
+
         staffAcceptOrder,
         staffStartPreparing,
         staffMarkReady,
@@ -4039,7 +5085,7 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         staffMarkTableCleaned,
         staffAddItemsToBill,
         staffUpdateOrderItemQuantity,
-        
+
         adminAddCategory,
         adminUpdateCategory,
         adminAddMenuItem,
@@ -4056,12 +5102,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         adminAddBranch,
         adminUpdateBranch,
         adminDeleteBranch,
-        
+        adminUpdateBranchQrSettings,
+
         superAdminToggleRestaurantStatus,
         superAdminUpdateRestaurantPlan,
         superAdminCreateRestaurant,
         superAdminDeleteRestaurant,
-        
+
         submitFeedback,
         resetAllState,
         addSystemNotification,
@@ -4073,6 +5120,13 @@ export function AppStateProvider({ children }: { children: React.ReactNode }) {
         login,
         signup,
         logout,
+        sendPasswordResetEmail,
+        updatePassword,
+        restaurantAccess,
+        clearRestaurantAccess,
+        approveRestaurant,
+        rejectRestaurant,
+        suspendRestaurant,
         updateOnboardingStep,
         verifyOnboardingEmail,
         onboardingSetupRestaurant,
@@ -4126,6 +5180,7 @@ export function useAppState() {
       coupons: context.coupons.filter((c) => c.restaurantId === rId),
       orders: context.orders.filter((o) => o.restaurantId === rId),
       waiterRequests: context.waiterRequests.filter((w) => w.restaurantId === rId),
+      customerSessions: context.customerSessions.filter((c) => c.restaurantId === rId),
       receipts: context.receipts.filter((r) => r.restaurantId === rId),
       users: context.users.filter((u) => u.restaurantId === rId || u.role === UserRole.SUPER_ADMIN),
     };
@@ -4145,6 +5200,7 @@ export function useAppState() {
     coupons: context.coupons.filter((c) => c.restaurantId === rId),
     orders: context.orders.filter((o) => o.restaurantId === rId),
     waiterRequests: context.waiterRequests.filter((w) => w.restaurantId === rId),
+    customerSessions: context.customerSessions.filter((c) => c.restaurantId === rId),
     receipts: context.receipts.filter((r) => r.restaurantId === rId),
     users: context.users.filter((u) => u.restaurantId === rId || u.role === UserRole.SUPER_ADMIN),
   };
